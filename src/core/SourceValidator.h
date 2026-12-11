@@ -14,7 +14,7 @@ struct SourceValidationConfig {
     std::optional<size_t> minExpectedSize;
     std::optional<size_t> maxExpectedSize;
     bool checkFreshness = false;
-    std::optional<std::chrono::system_clock::time_point> maxAge;
+    std::optional<std::chrono::hours> maxAge;
     bool allowEmpty = false;
 };
 
@@ -36,7 +36,8 @@ public:
         const std::string& sourceName,
         size_t totalRows = 0,
         size_t malformedRows = 0,
-        size_t duplicateRows = 0
+        size_t duplicateRows = 0,
+        std::optional<std::chrono::system_clock::time_point> sourceModifiedAt = std::nullopt
     ) const;
 
     Result<void> validateHeaders(const std::vector<std::string>& headers) const;

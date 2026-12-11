@@ -26,7 +26,7 @@ public:
     Result<void> commitTransaction() override;
     Result<void> rollbackTransaction() override;
     Result<void> completeRun(const std::string&, RunStatus) override;
-    Result<void> sealRun(const std::string&, int, const std::string&) override { return Result<void>::ok(); }
+    Result<void> sealRun(const std::string&, int, const std::string&) override;
     Result<void> prepareBulkInsert() override;
     Result<void> bulkInsertViolation(const ViolationRecord&, const std::string&, const std::string&) override;
     Result<void> finalizeBulkInsert() override;

@@ -355,8 +355,12 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
         if (hasHmacKey_) {
             auto signature = manifestSignature(result.runId, findingHashes);
             if (auto r = store_->sealRun(result.runId, static_cast<int>(findingHashes.size()), signature); r.hasError()) {
-                store_->rollbackTransaction();
-                store_->completeRun(result.runId, RunStatus::Failed);
+                if (auto rr = store_->rollbackTransaction(); rr.hasError()) {
+                    SPDLOG_ERROR("Secondary rollback failure for run {}: {}", result.runId, rr.error().message);
+                }
+                if (auto rc = store_->completeRun(result.runId, RunStatus::Failed); rc.hasError()) {
+                    SPDLOG_ERROR("Secondary failure marking run {} FAILED: {}", result.runId, rc.error().message);
+                }
                 return Result<ReconciliationResult>::err(r.error());
             }
         }

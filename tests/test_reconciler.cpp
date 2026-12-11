@@ -188,6 +188,26 @@ TEST_CASE("Reconciler - commit failure rolls back", "[reconciler]") {
     REQUIRE(store.getLastRunStatus() == RunStatus::Failed);
 }
 
+TEST_CASE("Reconciler fails closed at each run-finalization boundary", "[reconciler][failure]") {
+    constexpr const char* key = "dGhpcyBpcyBhIHRlc3Qga2V5IGZvciBzaWduaW5nIT0=";
+    const std::unordered_map<std::string, Identity> hr = { { "101", { "101", "Alice", "Eng" } } };
+    const std::unordered_map<std::string, Identity> system = { { "999", { "999", "Hacker", "Unk" } } };
+
+    for (const std::string failure : {"beginTransaction", "prepareBulk", "sealRun", "completeRunSuccess"}) {
+        INFO(failure);
+        MockViolationStore store;
+        store.setFailAt(failure);
+        Reconciler reconciler(&store, key);
+
+        auto result = reconciler.runReconciliation(hr, system, Reconciler::RunMode::Normal);
+        REQUIRE(result.hasError());
+        REQUIRE(result.error().code == "MOCK");
+        REQUIRE_FALSE(store.wasTransactionCommitted());
+        REQUIRE(store.getLastRunStatus() == RunStatus::Failed);
+        if (failure != "beginTransaction") REQUIRE(store.wasTransactionRolledBack());
+    }
+}
+
 TEST_CASE("Reconciler - hash is deterministic", "[reconciler]") {
     MockViolationStore store;
     Reconciler reconciler(&store, ""); // No HMAC key

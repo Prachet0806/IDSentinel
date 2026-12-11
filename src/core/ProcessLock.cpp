@@ -29,6 +29,7 @@ ProcessLock::~ProcessLock() {
 }
 
 Result<bool> ProcessLock::tryAcquire() {
+    if (held_) return Result<bool>::ok(true);
 #ifdef _WIN32
     if (!lockPath_.parent_path().empty()) {
         std::error_code ec;

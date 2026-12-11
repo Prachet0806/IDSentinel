@@ -3,6 +3,7 @@
 #include "core/Reconciler.h"
 #include "core/Logging.h"
 #include "core/SourceValidator.h"
+#include "core/Freshness.h"
 #include "parsers/CSVParser.h"
 #include "persistence/ComplianceStore.h"
 #include "connectors/NetworkConnector.h"
@@ -222,10 +223,10 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
             return false;
         }
         using namespace std::chrono;
-        auto age = duration_cast<hours>(file_clock::now() - mtime);
-        if (age.count() > cfg.source.maxFileAgeHours) {
-            SPDLOG_CRITICAL("{} source file is {}h old (max allowed: {}h). Aborting reconciliation.",
-                            sourceName, age.count(), cfg.source.maxFileAgeHours);
+        const auto age = file_clock::now() - mtime;
+        if (exceedsFreshnessLimit(age, hours(cfg.source.maxFileAgeHours))) {
+            SPDLOG_CRITICAL("{} source file exceeds the {}h freshness limit (age rounded up: {}m). Aborting reconciliation.",
+                            sourceName, cfg.source.maxFileAgeHours, ceil<minutes>(age).count());
             return false;
         }
         return true;

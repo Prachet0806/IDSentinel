@@ -1,10 +1,29 @@
 # IDSentinel
 
-**A Resilient, Audit-Ready Identity Reconciliation Engine (C++23)**
+*IDSentinel · `upgrade`*
 
-IDSentinel is a C++23 identity reconciliation engine that compares an **authoritative HR identity feed** against a **target system snapshot**, detects compliance gaps (orphan/missing accounts, attribute drift), and persists **immutable, audit-grade evidence** to a SQLite governance ledger.
+An identity-reconciliation engine whose findings **can be verified after the fact**. It compares an HR feed with a target-system snapshot, finds orphan or missing accounts and attribute drift, and seals each run with an HMAC-signed manifest.
 
----
+```mermaid
+flowchart LR
+  H[HR feed] --> V[Fail-closed input validation]
+  T[Target snapshot] --> V
+  V --> R[Single-writer reconciliation]
+  R --> E[Immutable finding evidence]
+  E --> M[Signed run manifest]
+  M --> C[idsentinel verify]
+  E --> W[Separate status workflow]
+```
+
+**What's different**
+
+- **Evidence is immutable; workflow can change.** Triggers reject UPDATE and DELETE on `finding_evidence`; status changes occupy a separate table with transition history.
+- **Runs are sealed.** HMAC-SHA256 covers run ID, finding count, and ordered finding hashes. `idsentinel verify` checks zero-finding runs too. *Tradeoff: operators must manage the key.*
+- **Bad input stops the run.** Schema, duplicate-ID, malformed-row threshold (5%), and size checks gate runs; network feeds are HTTPS-only and a single-writer lock prevents concurrent reconciliation.
+
+**Evidence:** 11 Catch2 test files with mocks, CI and nightly workflows, and clang-tidy and cppcheck checks.
+
+**Not yet built:** Delta reconciliation between runs or a remediation connector.
 
 ## Features
 

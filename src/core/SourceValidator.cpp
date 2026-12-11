@@ -1,4 +1,6 @@
 #include "SourceValidator.h"
+#include "Freshness.h"
+#include "config/Config.h"
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <chrono>
@@ -38,13 +40,25 @@ Result<SourceValidationResult> SourceValidator::validate( // NOLINT(readability-
     const std::string& sourceName,
     size_t totalRows, // NOLINT(bugprone-easily-swappable-parameters): named row counts follow CSVParseResult order
     size_t malformedRows,
-    size_t duplicateRows
+    size_t duplicateRows,
+    std::optional<std::chrono::system_clock::time_point> sourceModifiedAt
 ) const {
     SourceValidationResult result;
     result.totalRows = totalRows > 0 ? totalRows : identities.size();
     result.validRows = identities.size();
     result.malformedRows = malformedRows;
     result.duplicateRows = duplicateRows;
+
+    if (config_.checkFreshness) {
+        if (!config_.maxAge || !sourceModifiedAt) {
+            return Result<SourceValidationResult>::err(Error{
+                "VALIDATION_FRESHNESS", "Freshness cannot be verified for " + sourceName + " without a maximum age and source timestamp"});
+        }
+        if (exceedsFreshnessLimit(std::chrono::system_clock::now() - *sourceModifiedAt, *config_.maxAge)) {
+            return Result<SourceValidationResult>::err(Error{
+                "VALIDATION_FRESHNESS", sourceName + " source exceeds the configured maximum age"});
+        }
+    }
 
     if (identities.empty()) {
         if (!config_.allowEmpty) {
@@ -96,10 +110,6 @@ Result<SourceValidationResult> SourceValidator::validate( // NOLINT(readability-
         );
     }
 
-    if (config_.checkFreshness && config_.maxAge) {
-        result.warnings.push_back("Freshness check not yet implemented for " + sourceName);
-    }
-
     for (const auto& [id, identity] : identities) {
         if (id.empty()) {
             result.errors.push_back("Empty identity ID found in " + sourceName);
@@ -137,11 +147,18 @@ bool SourceValidator::hasRequiredColumns(const std::vector<std::string>& headers
 
 Result<SourceValidationConfig> SourceValidator::fromConfig(const struct Config& cfg) {
     constexpr double kDefaultMaxMalformedRatio = 0.05; // NOLINT(readability-magic-numbers): 5% malformed-row tolerance
-    (void)cfg;
+    if (cfg.source.maxFileAgeHours < 0) {
+        return Result<SourceValidationConfig>::err(Error{
+            "VALIDATION_CONFIG", "source.max_file_age_hours must be nonnegative"});
+    }
     SourceValidationConfig vconfig;
     vconfig.requiredColumns = {"id", "name", "department"};
     vconfig.maxMalformedRatio = kDefaultMaxMalformedRatio;
     vconfig.maxDuplicateRows = 0;
     vconfig.allowEmpty = false;
+    if (cfg.source.maxFileAgeHours > 0) {
+        vconfig.checkFreshness = true;
+        vconfig.maxAge = std::chrono::hours(cfg.source.maxFileAgeHours);
+    }
     return Result<SourceValidationConfig>::ok(vconfig);
 }

@@ -34,9 +34,16 @@ Result<void> MockViolationStore::rollbackTransaction() {
 }
 
 Result<void> MockViolationStore::completeRun(const std::string& runId, RunStatus status) {
-    if (failAt_ == "completeRun") return Result<void>::err(Error{ "MOCK", "completeRun failed" });
+    if (failAt_ == "completeRun" || (failAt_ == "completeRunSuccess" && status == RunStatus::Success)) {
+        return Result<void>::err(Error{ "MOCK", "completeRun failed" });
+    }
     lastRunId_ = runId;
     lastRunStatus_ = status;
+    return Result<void>::ok();
+}
+
+Result<void> MockViolationStore::sealRun(const std::string&, int, const std::string&) {
+    if (failAt_ == "sealRun") return Result<void>::err(Error{ "MOCK", "sealRun failed" });
     return Result<void>::ok();
 }
 

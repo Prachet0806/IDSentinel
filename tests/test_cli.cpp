@@ -142,10 +142,46 @@ TEST_CASE("CLI dry run creates no database or log directories", "[cli][dry-run]"
     CLIOptions options;
     options.configPath = configPath;
     options.dryRun = true;
+    REQUIRE(runReconcile(options) == 1);
     options.allowLocalFallback = true;
     REQUIRE(runReconcile(options) == 0);
     REQUIRE_FALSE(std::filesystem::exists(directory / "new_db"));
     REQUIRE_FALSE(std::filesystem::exists(directory / "new_logs"));
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("CLI rejects a local source older than the exact freshness limit", "[cli][freshness]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_freshness_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto hrPath = directory / "hr.csv";
+    const auto targetPath = directory / "target.csv";
+    const auto configPath = directory / "config.toml";
+    { std::ofstream hr(hrPath); hr << "101,Alice,IT\n"; }
+    { std::ofstream target(targetPath); target << "101,Alice,IT\n"; }
+    {
+        std::ofstream config(configPath);
+        config << "[network]\nhr_feed_url = \"https://127.0.0.1:1/feed.csv\"\n"
+               << "timeout_seconds = 1\nmax_retries = 0\n"
+               << "[source]\nhr_fallback_path = \"" << hrPath.generic_string() << "\"\n"
+               << "target_path = \"" << targetPath.generic_string() << "\"\n"
+               << "max_file_age_hours = 1\n";
+    }
+    std::filesystem::last_write_time(hrPath,
+        std::filesystem::file_time_type::clock::now() - std::chrono::minutes(90));
+
+    CurlGlobal curl;
+    CLIOptions options;
+    options.configPath = configPath;
+    options.dryRun = true;
+    options.allowLocalFallback = true;
+    REQUIRE(runReconcile(options) == 1);
+
+    std::filesystem::last_write_time(hrPath,
+        std::filesystem::file_time_type::clock::now() - std::chrono::minutes(30));
+    REQUIRE(runReconcile(options) == 0);
+
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
 }

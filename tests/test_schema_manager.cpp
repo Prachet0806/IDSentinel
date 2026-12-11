@@ -183,3 +183,70 @@ TEST_CASE("SchemaManager - legacy schema fails closed and preserves data", "[sch
 
     removeDb(dbPath);
 }
+
+TEST_CASE("SchemaManager refuses a populated database with the main-branch schema", "[schema_manager][legacy]") {
+    const auto dbPath = tempDb("main_branch_legacy");
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    const char* mainSchema = R"SQL(
+        CREATE TABLE recon_runs (
+            run_id TEXT PRIMARY KEY, source_system TEXT NOT NULL, target_system TEXT NOT NULL,
+            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, completed_at TIMESTAMP,
+            status TEXT CHECK(status IN ('RUNNING','SUCCESS','FAILED')),
+            total_violations INTEGER DEFAULT 0
+        );
+        CREATE TABLE compliance_findings (
+            finding_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+            user_id TEXT NOT NULL, violation_type TEXT NOT NULL,
+            severity TEXT CHECK(severity IN ('LOW','MEDIUM','HIGH','CRITICAL')),
+            detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, status TEXT DEFAULT 'OPEN',
+            integrity_hash TEXT, FOREIGN KEY(run_id) REFERENCES recon_runs(run_id)
+        );
+        CREATE TABLE violation_history (
+            user_id TEXT NOT NULL, violation_type TEXT NOT NULL,
+            first_detected TIMESTAMP, last_detected TIMESTAMP,
+            occurrence_count INTEGER DEFAULT 1, PRIMARY KEY (user_id, violation_type)
+        );
+        CREATE TRIGGER trg_update_history AFTER INSERT ON compliance_findings BEGIN
+            UPDATE violation_history SET last_detected = NEW.detected_at,
+                occurrence_count = occurrence_count + 1
+            WHERE user_id = NEW.user_id AND violation_type = NEW.violation_type;
+            INSERT OR IGNORE INTO violation_history
+                (user_id, violation_type, first_detected, last_detected)
+            VALUES (NEW.user_id, NEW.violation_type, NEW.detected_at, NEW.detected_at);
+        END;
+        CREATE TRIGGER trg_update_run_summary AFTER INSERT ON compliance_findings BEGIN
+            UPDATE recon_runs SET total_violations = total_violations + 1
+            WHERE run_id = NEW.run_id;
+        END;
+        INSERT INTO recon_runs (run_id, source_system, target_system, status)
+            VALUES ('RUN_MAIN', 'HR_API', 'TARGET_SYSTEM', 'SUCCESS');
+        INSERT INTO compliance_findings
+            (run_id, user_id, violation_type, severity, integrity_hash)
+            VALUES ('RUN_MAIN', '101', 'ORPHAN_ACCOUNT', 'CRITICAL', 'legacy-hash');
+    )SQL";
+    REQUIRE(sqlite3_exec(db, mainSchema, nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    REQUIRE(rawCount(dbPath, "SELECT total_violations FROM recon_runs WHERE run_id='RUN_MAIN';") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM violation_history;") == 1);
+
+    {
+        ComplianceStore writer(dbPath);
+        const auto result = writer.openForWrite();
+        REQUIRE(result.hasError());
+        REQUIRE(result.error().code == "SCHEMA_LEGACY");
+    }
+    {
+        ComplianceStore reader(dbPath);
+        const auto result = reader.openReadOnly();
+        REQUIRE(result.hasError());
+        REQUIRE(result.error().code == "SCHEMA_LEGACY");
+    }
+
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM recon_runs;") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM compliance_findings;") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM violation_history;") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_update_%';") == 2);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_version';") == 0);
+    removeDb(dbPath);
+}
