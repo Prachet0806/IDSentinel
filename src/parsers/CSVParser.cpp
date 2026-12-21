@@ -1,4 +1,5 @@
 #include "CSVParser.h"
+#include "core/IdentityId.h"
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -134,7 +135,7 @@ Result<ColumnMap> mapHeaderColumns(const std::vector<std::string>& header) {
 }
 }
 
-Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input) { // NOLINT(readability-function-cognitive-complexity)
+Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCaseSensitive) { // NOLINT(readability-function-cognitive-complexity)
     CSVParseResult result;
     std::string line;
     bool firstNonEmpty = true;
@@ -196,16 +197,18 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input) { // NOLI
         ++result.totalRows;
 
         const std::size_t need = std::max({columns.id, columns.name, columns.department});
+        const std::string id = cols.size() > columns.id
+            ? normalizeIdentityId(cols[columns.id], idCaseSensitive) : std::string{};
         if (cols.size() > need) {
-            if (cols[columns.id].empty()) {
-                result.quarantinedRows.emplace_back(lineNumber, line, "empty id");
+            if (id.empty()) {
+                result.quarantinedRows.emplace_back(lineNumber, line, "empty id", std::nullopt);
                 ++result.malformedRows;
             } else {
                 auto [it, inserted] = result.identities.try_emplace(
-                    cols[columns.id],
-                    Identity{cols[columns.id], cols[columns.name], cols[columns.department]});
+                    id,
+                    Identity{id, cols[columns.name], cols[columns.department]});
                 if (!inserted) {
-                    SPDLOG_WARN("Duplicate ID in CSV: {}, keeping first occurrence", cols[columns.id]);
+                    SPDLOG_WARN("Duplicate ID in CSV: {}, keeping first occurrence", id);
                     ++result.duplicateRows;
                 } else {
                     ++result.validRows;
@@ -217,9 +220,10 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input) { // NOLI
                 if (!c.empty()) { anyContent = true; break; }
             }
             if (anyContent) {
-                result.quarantinedRows.emplace_back(lineNumber, line, "insufficient columns (got " + std::to_string(cols.size()) + ", need " + std::to_string(need + 1) + ")");
+                result.quarantinedRows.emplace_back(lineNumber, line, "insufficient columns (got " + std::to_string(cols.size()) + ", need " + std::to_string(need + 1) + ")",
+                    id.empty() ? std::nullopt : std::optional<std::string>{id});
             } else {
-                result.quarantinedRows.emplace_back(lineNumber, line, "empty row");
+                result.quarantinedRows.emplace_back(lineNumber, line, "empty row", std::nullopt);
             }
             ++result.malformedRows;
         }
@@ -227,17 +231,17 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input) { // NOLI
     return Result<CSVParseResult>::ok(std::move(result));
 }
 
-Result<CSVParseResult> CSVParser::parse(const std::string& csv) {
+Result<CSVParseResult> CSVParser::parse(const std::string& csv, bool idCaseSensitive) {
     std::stringstream ss(csv);
-    return parseFromStream(ss);
+    return parseFromStream(ss, idCaseSensitive);
 }
 
-Result<CSVParseResult> CSVParser::parseFile(const std::filesystem::path& path) {
+Result<CSVParseResult> CSVParser::parseFile(const std::filesystem::path& path, bool idCaseSensitive) {
     std::ifstream file(path);
     if (!file.is_open()) {
         return Result<CSVParseResult>::err(Error{ "FILE_OPEN", "Unable to open file: " + path.string() });
     }
-    auto result = parseFromStream(file);
+    auto result = parseFromStream(file, idCaseSensitive);
     if (file.bad()) {
         return Result<CSVParseResult>::err(Error{ "FILE_READ", "Failed to read file: " + path.string() });
     }

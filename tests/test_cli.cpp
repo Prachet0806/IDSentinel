@@ -8,6 +8,7 @@
 #include <iostream>
 #include <chrono>
 #include <connectors/NetworkConnector.h>
+#include <persistence/ComplianceStore.h>
 
 namespace {
 Result<CLIOptions> runParse(std::vector<std::string> args) {
@@ -70,6 +71,53 @@ TEST_CASE("CLI - config and keygen subcommands", "[cli]") {
     REQUIRE(keygen.hasValue());
     REQUIRE(keygen.value().command == CLIOptions::Command::Keygen);
     REQUIRE(keygen.value().keyFormat == "hex");
+}
+
+TEST_CASE("CLI - close requires finding, actor and reason", "[cli]") {
+    REQUIRE(runParse({"idsentinel", "close", "--finding-id", "12"}).hasError());
+    auto parsed = runParse({"idsentinel", "close", "--finding-id", "12",
+                            "--by", "reviewer", "--reason", "Verified false positive"});
+    REQUIRE(parsed.hasValue());
+    REQUIRE(parsed.value().command == CLIOptions::Command::Close);
+    REQUIRE(parsed.value().findingId == 12);
+    REQUIRE(parsed.value().closeActor == "reviewer");
+    REQUIRE(parsed.value().closeReason == "Verified false positive");
+}
+
+TEST_CASE("CLI close updates status and rejects a second closure", "[cli][close]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_close_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto dbPath = directory / "ledger.db";
+    const auto configPath = directory / "config.toml";
+    int findingId = 0;
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.init().hasValue());
+        REQUIRE(store.startRun(RunRecord{"CLOSE_RUN", "HR_API", "TARGET_SYSTEM"}).hasValue());
+        REQUIRE(store.logViolation(ViolationRecord{"E123", ViolationType::OrphanAccount, Severity::Critical},
+                                   "CLOSE_RUN", "signed-hash").hasValue());
+        REQUIRE(store.completeRun("CLOSE_RUN", RunStatus::Success).hasValue());
+        findingId = store.queryFindings("CLOSE_RUN", 10, 0).value()[0].findingId;
+    }
+    { std::ofstream config(configPath); config << "[database]\npath = \"" << dbPath.generic_string() << "\"\n"; }
+    CLIOptions options;
+    options.configPath = configPath;
+    options.findingId = findingId;
+    options.closeActor = "reviewer";
+    options.closeReason = "Confirmed false positive";
+    REQUIRE(runClose(options) == 0);
+    REQUIRE(runClose(options) == 1);
+    {
+        ComplianceStore reader(dbPath);
+        REQUIRE(reader.openReadOnly().hasValue());
+        auto findings = reader.queryFindings("CLOSE_RUN", 10, 0);
+        REQUIRE(findings.hasValue());
+        REQUIRE(findings.value()[0].status == FindingStatus::Closed);
+        REQUIRE(findings.value()[0].closureReason == "Confirmed false positive");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
 }
 
 TEST_CASE("CLI - runConfig validates malformed config", "[cli]") {
@@ -147,6 +195,85 @@ TEST_CASE("CLI dry run creates no database or log directories", "[cli][dry-run]"
     REQUIRE(runReconcile(options) == 0);
     REQUIRE_FALSE(std::filesystem::exists(directory / "new_db"));
     REQUIRE_FALSE(std::filesystem::exists(directory / "new_logs"));
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("CLI refuses to classify accounts when an HR row has no ID", "[cli][csv]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_unknown_id_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto hrPath = directory / "hr.csv";
+    const auto targetPath = directory / "target.csv";
+    const auto configPath = directory / "config.toml";
+    {
+        std::ofstream hr(hrPath);
+        std::ofstream target(targetPath);
+        for (int i = 0; i < 19; ++i) {
+            const std::string row = "E" + std::to_string(i) + ",Employee,IT\n";
+            hr << row;
+            target << row;
+        }
+        hr << ",Unknown,IT\n";
+    }
+    {
+        std::ofstream config(configPath);
+        config << "[network]\nhr_feed_url = \"https://127.0.0.1:1/feed.csv\"\n"
+               << "timeout_seconds = 1\nmax_retries = 0\n"
+               << "[source]\nhr_fallback_path = \"" << hrPath.generic_string() << "\"\n"
+               << "target_path = \"" << targetPath.generic_string() << "\"\n";
+    }
+    CurlGlobal curl;
+    CLIOptions options;
+    options.configPath = configPath;
+    options.dryRun = true;
+    options.allowLocalFallback = true;
+    REQUIRE(runReconcile(options) == 1);
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("CLI rejects an HR feed below 80 percent of the previous successful run", "[cli][size]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_size_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto dbPath = directory / "ledger.db";
+    const auto hrPath = directory / "hr.csv";
+    const auto targetPath = directory / "target.csv";
+    const auto configPath = directory / "config.toml";
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.init().hasValue());
+        REQUIRE(store.startRun(RunRecord{"BASELINE", "HR_API", "TARGET_SYSTEM", size_t{100}}).hasValue());
+        REQUIRE(store.completeRun("BASELINE", RunStatus::Success).hasValue());
+    }
+    const auto writeFeed = [&](int count) {
+        std::ofstream hr(hrPath);
+        std::ofstream target(targetPath);
+        for (int i = 0; i < count; ++i) {
+            const std::string row = "E" + std::to_string(i) + ",Employee,IT\n";
+            hr << row;
+            target << row;
+        }
+    };
+    {
+        std::ofstream config(configPath);
+        config << "[network]\nhr_feed_url = \"https://127.0.0.1:1/feed.csv\"\n"
+               << "timeout_seconds = 1\nmax_retries = 0\n"
+               << "[database]\npath = \"" << dbPath.generic_string() << "\"\n"
+               << "[source]\nhr_fallback_path = \"" << hrPath.generic_string() << "\"\n"
+               << "target_path = \"" << targetPath.generic_string() << "\"\n"
+               << "min_hr_size_percent = 80\n";
+    }
+    CurlGlobal curl;
+    CLIOptions options;
+    options.configPath = configPath;
+    options.dryRun = true;
+    options.allowLocalFallback = true;
+    writeFeed(50);
+    REQUIRE(runReconcile(options) == 1);
+    writeFeed(80);
+    REQUIRE(runReconcile(options) == 0);
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
 }

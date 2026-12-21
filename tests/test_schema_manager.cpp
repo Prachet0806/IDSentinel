@@ -98,6 +98,56 @@ TEST_CASE("SchemaManager - schema version is stamped", "[schema_manager]") {
     removeDb(dbPath);
 }
 
+TEST_CASE("SchemaManager upgrades v2 findings and status history without loss", "[schema_manager]") {
+    auto dbPath = tempDb("upgrade_v2");
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    const char* v2 = R"SQL(
+        CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+        INSERT INTO schema_version(version) VALUES(2);
+        CREATE TABLE recon_runs(run_id TEXT PRIMARY KEY,source_system TEXT NOT NULL,target_system TEXT NOT NULL,
+            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,completed_at TIMESTAMP,
+            status TEXT NOT NULL,total_violations INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE finding_evidence(finding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES recon_runs(run_id),user_id TEXT NOT NULL,
+            violation_type TEXT NOT NULL,severity TEXT NOT NULL,detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            integrity_hash TEXT NOT NULL);
+        CREATE TABLE finding_status(finding_id INTEGER PRIMARY KEY REFERENCES finding_evidence(finding_id),
+            status TEXT NOT NULL CHECK(status IN ('OPEN','REVIEW','REMEDIATED')),
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_by TEXT NOT NULL DEFAULT 'system');
+        CREATE TABLE finding_status_history(history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            finding_id INTEGER NOT NULL REFERENCES finding_evidence(finding_id),old_status TEXT NOT NULL,
+            new_status TEXT NOT NULL CHECK(new_status IN ('OPEN','REVIEW','REMEDIATED')),
+            changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,changed_by TEXT NOT NULL DEFAULT 'system');
+        CREATE TABLE run_manifests(run_id TEXT PRIMARY KEY REFERENCES recon_runs(run_id),
+            algorithm_version INTEGER NOT NULL,expected_count INTEGER NOT NULL,signature TEXT NOT NULL);
+        INSERT INTO recon_runs(run_id,source_system,target_system,status) VALUES('OLD','HR_API','TARGET_SYSTEM','SUCCESS');
+        INSERT INTO finding_evidence(run_id,user_id,violation_type,severity,integrity_hash)
+            VALUES('OLD','E123','ORPHAN_ACCOUNT','CRITICAL','sealed-hash');
+        INSERT INTO finding_status(finding_id,status,updated_by) VALUES(1,'REVIEW','legacy-reviewer');
+        INSERT INTO finding_status_history(finding_id,old_status,new_status,changed_by)
+            VALUES(1,'OPEN','REVIEW','legacy-reviewer');
+    )SQL";
+    REQUIRE(sqlite3_exec(db, v2, nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    {
+        ComplianceStore reader(dbPath);
+        REQUIRE(reader.openReadOnly().hasValue());
+        REQUIRE_FALSE(reader.latestSuccessfulHrCount().value().has_value());
+        REQUIRE(reader.queryFindings("OLD", 10, 0).value()[0].status == FindingStatus::Review);
+    }
+    {
+        ComplianceStore writer(dbPath);
+        REQUIRE(writer.openForWrite().hasValue());
+        REQUIRE(writer.queryFindings("OLD", 10, 0).value()[0].status == FindingStatus::Review);
+        REQUIRE(writer.closeFinding(1, "new-reviewer", "case closed").hasValue());
+    }
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM finding_evidence;") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM finding_status_history;") == 2);
+    REQUIRE(rawCount(dbPath, "SELECT MAX(version) FROM schema_version;") == SchemaManager::kCurrentVersion);
+    removeDb(dbPath);
+}
+
 TEST_CASE("ComplianceStore - openReadOnly never mutates durable state", "[schema_manager]") {
     auto dbPath = tempDb("readonly");
 

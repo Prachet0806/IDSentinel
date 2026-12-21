@@ -9,6 +9,7 @@
 
 inline constexpr int kDefaultBusyTimeoutMs = 5000; // SQLite busy wait in milliseconds.
 inline constexpr size_t kDefaultLogRetentionFiles = 30;
+inline constexpr int kDefaultMinHrSizePercent = 80;
 
 struct NetworkConfig {
     std::string hrFeedUrl = "https://gist.githubusercontent.com/dummy/raw/hr_feed.csv";
@@ -34,6 +35,8 @@ struct SourceConfig {
     // Maximum age (hours) of a file-backed source before it is rejected.
     // 0 = freshness check disabled.
     int maxFileAgeHours = 0;
+    bool idCaseSensitive = false;
+    int minHrSizePercent = kDefaultMinHrSizePercent; // 0 disables the previous-successful-run size gate.
     std::filesystem::path hrFallbackPath;
     std::filesystem::path targetPath;
 };

@@ -16,6 +16,9 @@ struct FindingView {
     std::string detectedAt;
     FindingStatus status = FindingStatus::Open;
     std::string integrityHash;
+    std::string statusUpdatedAt;
+    std::string statusUpdatedBy;
+    std::string closureReason;
 };
 
 struct RunInfo {

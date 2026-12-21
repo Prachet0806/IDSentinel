@@ -26,6 +26,7 @@
 #include <iostream>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 
 namespace {
 constexpr int kBase64LineBlock = 4;
@@ -71,6 +72,8 @@ void printConfig(const Config& cfg) {
     fmt::print("  drift_severity: {}\n", toString(cfg.policy.driftSeverity));
     fmt::print("\nSource:\n");
     fmt::print("  max_file_age_hours: {}\n", cfg.source.maxFileAgeHours);
+    fmt::print("  id_case_sensitive: {}\n", cfg.source.idCaseSensitive ? "true" : "false");
+    fmt::print("  min_hr_size_percent: {}\n", cfg.source.minHrSizePercent);
     fmt::print("\nLogging:\n");
     fmt::print("  level: {}\n", static_cast<int>(cfg.logging.level));
     fmt::print("  format: {}\n", cfg.logging.format == LogFormat::Json ? "json" : "text");
@@ -80,6 +83,28 @@ void printConfig(const Config& cfg) {
     fmt::print("  daily_rotation: {}\n", cfg.logging.dailyRotation ? "true" : "false");
     fmt::print("\nSecurity:\n");
     fmt::print("  hmac_key: {}\n", cfg.security.hmacKey.empty() ? "(not set)" : "(set)");
+}
+
+bool reportQuarantine(const std::string& source, const CSVParseResult& parsed,
+                      const std::unordered_map<std::string, Identity>& accepted,
+                      std::unordered_set<std::string>& excluded) {
+    bool safe = true;
+    for (const auto& row : parsed.quarantinedRows) {
+        if (!row.id) {
+            SPDLOG_CRITICAL("{} row {} quarantined ({}); no usable ID, so reconciliation cannot safely classify accounts",
+                            source, row.rowNumber, row.reason);
+            safe = false;
+        } else if (accepted.contains(*row.id)) {
+            SPDLOG_CRITICAL("{} row {} quarantined (ID {}, {}); another row has the same ID",
+                            source, row.rowNumber, *row.id, row.reason);
+            safe = false;
+        } else {
+            SPDLOG_WARN("{} row {} quarantined (ID {}, {}); account classification for this ID is indeterminate",
+                        source, row.rowNumber, *row.id, row.reason);
+            excluded.insert(*row.id);
+        }
+    }
+    return safe;
 }
 }
 
@@ -117,6 +142,13 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
     verify->add_option("--hmac-key", opts.verifyHmacKey, "HMAC key (base64) for verification");
     verify->add_option("--config", opts.configPath, "Path to config file");
 
+    auto* close = app.add_subcommand("close", "Close a finding with an audited actor and reason");
+    close->add_option("--finding-id", opts.findingId, "Finding ID to close")
+        ->required()->check(CLI::Range(1, (std::numeric_limits<int>::max)()));
+    close->add_option("--by", opts.closeActor, "Operator or reviewer identity")->required();
+    close->add_option("--reason", opts.closeReason, "Reason for closure")->required();
+    close->add_option("--config", opts.configPath, "Path to config file");
+
     app.set_config("--config", "", "Config file", false);
     app.require_subcommand(0, 1);
 
@@ -143,6 +175,7 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
         else if (cmd == "config") opts.command = CLIOptions::Command::Config;
         else if (cmd == "keygen") opts.command = CLIOptions::Command::Keygen;
         else if (cmd == "verify") opts.command = CLIOptions::Command::Verify;
+        else if (cmd == "close") opts.command = CLIOptions::Command::Close;
     }
 
     return Result<CLIOptions>::ok(opts);
@@ -205,7 +238,7 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     std::unordered_map<std::string, Identity> hrIdentities;
     CSVParseResult hrParseResult;
     if (!hrCsv.empty()) {
-        auto parseResult = CSVParser::parse(hrCsv);
+        auto parseResult = CSVParser::parse(hrCsv, cfg.source.idCaseSensitive);
         if (parseResult.hasError()) {
             SPDLOG_ERROR("Failed to parse HR feed: {}", parseResult.error().message);
             return 1;
@@ -234,6 +267,8 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
 
     if (hrIdentities.empty()) {
         if (!opts.allowLocalFallback) {
+            std::unordered_set<std::string> ignored;
+            reportQuarantine("HR", hrParseResult, hrIdentities, ignored);
             SPDLOG_CRITICAL("HR feed contains no valid identities; local fallback disabled.");
             return 1;
         }
@@ -246,7 +281,7 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
         if (std::filesystem::exists(localPath)) {
             SPDLOG_WARN("Using local HR fallback file: {}", localPath.string());
             if (!checkFreshness(localPath, "HR")) return 1;
-            auto parseResult = CSVParser::parseFile(localPath);
+            auto parseResult = CSVParser::parseFile(localPath, cfg.source.idCaseSensitive);
             if (parseResult.hasError()) {
                 SPDLOG_ERROR("Failed to parse local HR feed: {}", parseResult.error().message);
                 return 1;
@@ -256,12 +291,15 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
         }
     }
 
+    SPDLOG_INFO("Loaded {} HR identities (total rows: {}, malformed: {}, duplicates: {})",
+                hrIdentities.size(), hrParseResult.totalRows, hrParseResult.malformedRows, hrParseResult.duplicateRows);
+
+    Reconciler::Exclusions exclusions;
+    if (!reportQuarantine("HR", hrParseResult, hrIdentities, exclusions.quarantinedHrIds)) return 1;
     if (hrIdentities.empty()) {
         SPDLOG_CRITICAL("No valid HR data available. Aborting reconciliation.");
         return 1;
     }
-    SPDLOG_INFO("Loaded {} HR identities (total rows: {}, malformed: {}, duplicates: {})",
-                hrIdentities.size(), hrParseResult.totalRows, hrParseResult.malformedRows, hrParseResult.duplicateRows);
 
     // Load system dump
     std::filesystem::path systemPath = cfg.source.targetPath;
@@ -276,7 +314,7 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
 
     if (!checkFreshness(systemPath, "Target")) return 1;
 
-    auto sysParseResultRaw = CSVParser::parseFile(systemPath);
+    auto sysParseResultRaw = CSVParser::parseFile(systemPath, cfg.source.idCaseSensitive);
     if (sysParseResultRaw.hasError()) {
         SPDLOG_ERROR("Failed to parse system dump: {}", sysParseResultRaw.error().message);
         return 1;
@@ -286,6 +324,7 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     auto systemIdentities = std::move(sysParseResult.identities);
     SPDLOG_INFO("Loaded {} system identities (total rows: {}, malformed: {}, duplicates: {})",
                 systemIdentities.size(), sysParseResult.totalRows, sysParseResult.malformedRows, sysParseResult.duplicateRows);
+    if (!reportQuarantine("Target", sysParseResult, systemIdentities, exclusions.quarantinedTargetIds)) return 1;
 
     // Source validation (fail-closed)
     constexpr double kMaxMalformedRatio = 0.05; // NOLINT(readability-magic-numbers): 5% malformed-row tolerance
@@ -382,10 +421,45 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
         }
     }
 
+    auto checkPreviousHrSize = [&](ComplianceStore& history) -> bool {
+        if (cfg.source.minHrSizePercent == 0) return true;
+        auto previous = history.latestSuccessfulHrCount();
+        if (previous.hasError()) {
+            SPDLOG_CRITICAL("Could not read previous successful HR size: {}", previous.error().message);
+            return false;
+        }
+        if (!previous.value()) {
+            SPDLOG_WARN("No successful run with a recorded HR size; size comparison starts after this run");
+            return true;
+        }
+        const size_t baseline = *previous.value();
+        const size_t percent = static_cast<size_t>(cfg.source.minHrSizePercent);
+        constexpr size_t kPercentBase = 100;
+        const size_t minimum = (baseline / kPercentBase) * percent +
+            ((baseline % kPercentBase) * percent + kPercentBase - 1) / kPercentBase;
+        if (hrIdentities.size() < minimum) {
+            SPDLOG_CRITICAL("HR feed has {} identities, below {}% of previous successful run ({} identities; minimum {}). Aborting.",
+                            hrIdentities.size(), cfg.source.minHrSizePercent, baseline, minimum);
+            return false;
+        }
+        SPDLOG_INFO("HR size check passed: {} identities versus previous successful run's {}",
+                    hrIdentities.size(), baseline);
+        return true;
+    };
+    if (store && !checkPreviousHrSize(*store)) return 1;
+    if (opts.dryRun && cfg.source.minHrSizePercent > 0 && std::filesystem::exists(cfg.database.path)) {
+        ComplianceStore history(cfg.database.path);
+        if (auto r = history.openReadOnly(); r.hasError()) {
+            SPDLOG_CRITICAL("Cannot read previous HR size: {}", r.error().message);
+            return 1;
+        }
+        if (!checkPreviousHrSize(history)) return 1;
+    }
+
     // Run reconciliation
     Reconciler reconciler(store.get(), cfg.security.hmacKey, &cfg.policy);
     auto mode = opts.dryRun ? Reconciler::RunMode::DryRun : Reconciler::RunMode::Normal;
-    auto result = reconciler.runReconciliation(hrIdentities, systemIdentities, mode);
+    auto result = reconciler.runReconciliation(hrIdentities, systemIdentities, mode, exclusions);
 
     if (result.hasError()) {
         SPDLOG_ERROR("Reconciliation failed: {}", result.error().message);
@@ -398,6 +472,8 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     SPDLOG_INFO("  Orphan Accounts: {}", res.orphanCount);
     SPDLOG_INFO("  Missing Accounts: {}", res.missingCount);
     SPDLOG_INFO("  Attribute Drift: {}", res.driftCount);
+    SPDLOG_INFO("  Indeterminate Orphan Accounts: {}", res.indeterminateOrphanCount);
+    SPDLOG_INFO("  Indeterminate Missing Accounts: {}", res.indeterminateMissingCount);
     SPDLOG_INFO("  Status: {}", res.success ? "SUCCESS" : "FAILED");
 
     if (opts.dryRun) {
@@ -476,6 +552,9 @@ int runInspect(const CLIOptions& opts) {
             j["severity"] = std::string(toString(f.severity));
             j["detected_at"] = f.detectedAt;
             j["status"] = std::string(toString(f.status));
+            j["status_updated_at"] = f.statusUpdatedAt;
+            j["status_updated_by"] = f.statusUpdatedBy;
+            if (!f.closureReason.empty()) j["closure_reason"] = f.closureReason;
             j["integrity_hash"] = f.integrityHash;
             arr.emplace_back(std::move(j));
         }
@@ -494,11 +573,49 @@ int runInspect(const CLIOptions& opts) {
                 f.findingId, f.runId, f.userId,
                 toString(f.type), toString(f.severity),
                 f.detectedAt, toString(f.status), f.integrityHash);
+            if (f.status == FindingStatus::Closed) {
+                std::cout << std::format("  Closed by {} at {}: {}\n",
+                    f.statusUpdatedBy, f.statusUpdatedAt, f.closureReason);
+            }
         }
         if (findings.empty()) {
             std::cout << "(no findings in this page; run has " << total << " total)\n";
         }
     }
+    return 0;
+}
+
+int runClose(const CLIOptions& opts) {
+    auto cfgResult = loadConfig(opts.configPath);
+    if (cfgResult.hasError()) {
+        std::cerr << "Config error: " << cfgResult.error().message << "\n";
+        return 1;
+    }
+    Config cfg = std::move(cfgResult.value());
+    if (!std::filesystem::exists(cfg.database.path)) {
+        std::cerr << "Database does not exist: " << cfg.database.path.string() << "\n";
+        return 1;
+    }
+    initLogging(cfg.logging.format, cfg.logging.level, cfg.logging.file,
+                cfg.logging.maxFileSizeMb, cfg.logging.maxFiles, cfg.logging.dailyRotation);
+    std::filesystem::path lockPath = cfg.database.path;
+    lockPath += ".lock";
+    ProcessLock lock(lockPath);
+    auto acquired = lock.tryAcquire();
+    if (acquired.hasError() || !acquired.value()) {
+        std::cerr << "Could not acquire database writer lock\n";
+        return 1;
+    }
+    ComplianceStore store(cfg.database.path, cfg.database.walMode, cfg.database.busyTimeoutMs);
+    if (auto r = store.openForWrite(); r.hasError()) {
+        std::cerr << "Could not open database: " << r.error().message << "\n";
+        return 1;
+    }
+    if (auto r = store.closeFinding(opts.findingId, opts.closeActor, opts.closeReason); r.hasError()) {
+        std::cerr << "Could not close finding: " << r.error().message << "\n";
+        return 1;
+    }
+    std::cout << "Closed finding " << opts.findingId << "\n";
     return 0;
 }
 

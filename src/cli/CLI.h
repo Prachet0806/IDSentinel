@@ -7,7 +7,7 @@
 #include <cstdint>
 
 struct CLIOptions {
-    enum class Command : std::uint8_t { Reconcile, Inspect, Config, Keygen, Verify } command = Command::Reconcile;
+    enum class Command : std::uint8_t { Reconcile, Inspect, Config, Keygen, Verify, Close } command = Command::Reconcile;
     std::optional<std::filesystem::path> configPath;
     bool dryRun = false;
     bool allowEmptyTarget = false;
@@ -21,6 +21,9 @@ struct CLIOptions {
     bool validateOnly = false;
     std::string verifyRunId;
     std::optional<std::string> verifyHmacKey;
+    int findingId = 0;
+    std::string closeActor;
+    std::string closeReason;
 };
 
 Result<CLIOptions> parseCLI(int argc, char* argv[]);
@@ -29,3 +32,4 @@ int runInspect(const CLIOptions& opts);
 int runConfig(const CLIOptions& opts);
 int runKeygen(const CLIOptions& opts);
 int runVerify(const CLIOptions& opts);
+int runClose(const CLIOptions& opts);

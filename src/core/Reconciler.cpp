@@ -211,7 +211,8 @@ std::string Reconciler::findingSignature(std::string_view runId, std::string_vie
 Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLINT(readability-function-cognitive-complexity): orchestration intentionally linear; helpers below keep each phase testable
     const std::unordered_map<std::string, Identity>& hrSource,
     const std::unordered_map<std::string, Identity>& targetSystem,
-    RunMode mode
+    RunMode mode,
+    const Exclusions& exclusions
 ) {
     if (hrSource.empty()) {
         return Result<ReconciliationResult>::err(Error{ "VALIDATION", "HR source empty" });
@@ -227,7 +228,7 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
         SPDLOG_INFO("DRY-RUN mode: no database writes will be performed");
     }
 
-    auto runRecord = RunRecord{ result.runId, "HR_API", "TARGET_SYSTEM" };
+    auto runRecord = RunRecord{ result.runId, "HR_API", "TARGET_SYSTEM", hrSource.size() };
     if (mode != RunMode::DryRun && store_) {
         if (auto r = store_->startRun(runRecord); r.hasError()) {
             return Result<ReconciliationResult>::err(r.error());
@@ -289,6 +290,11 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
     // ORPHAN_ACCOUNT: in target but not in HR
     for (const auto& id : sortedTarget) {
         if (hrSource.find(id) == hrSource.end()) {
+            if (exclusions.quarantinedHrIds.contains(id)) {
+                ++result.indeterminateOrphanCount;
+                SPDLOG_WARN("Orphan status indeterminate for ID {}: HR row was quarantined", id);
+                continue;
+            }
             ++result.orphanCount;
             if (!emitViolation(id, ViolationType::OrphanAccount, orphanSeverity_,
                                targetSystem.at(id).name)) {
@@ -302,6 +308,11 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
     if (success) {
         for (const auto& id : sortedHr) {
             if (targetSystem.find(id) == targetSystem.end()) {
+                if (exclusions.quarantinedTargetIds.contains(id)) {
+                    ++result.indeterminateMissingCount;
+                    SPDLOG_WARN("Missing-account status indeterminate for ID {}: target row was quarantined", id);
+                    continue;
+                }
                 ++result.missingCount;
                 if (!emitViolation(id, ViolationType::MissingAccount, missingSeverity_,
                                    hrSource.at(id).name)) {

@@ -5,6 +5,15 @@
 #include <filesystem>
 #include <cstdlib>
 
+TEST_CASE("Config - ID case sensitivity is explicit", "[config]") {
+    Config defaults;
+    REQUIRE_FALSE(defaults.source.idCaseSensitive);
+    Config configured;
+    auto parsed = toml::parse("[source]\nid_case_sensitive = true\n");
+    REQUIRE(parseConfig(parsed, configured).hasValue());
+    REQUIRE(configured.source.idCaseSensitive);
+}
+
 TEST_CASE("Config - load from TOML", "[config]") {
     std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "idsentinel_test";
     std::filesystem::create_directories(tmpDir);

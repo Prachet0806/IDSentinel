@@ -127,6 +127,9 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(./build/bin/IDSentinel keygen)"
 # Verify the signed run manifest and all finding hashes
 ./build/bin/IDSentinel verify --run-id RUN_abc123
 
+# Close one finding with an auditable actor and reason
+./build/bin/IDSentinel close --finding-id 42 --by reviewer@example.com --reason "Confirmed false positive"
+
 # Show current configuration
 ./build/bin/IDSentinel config
 
@@ -161,6 +164,8 @@ drift_severity = "HIGH"
 
 [source]
 max_file_age_hours = 0  # 0 = freshness check disabled; >0 rejects stale local files
+id_case_sensitive = false  # IDs are trimmed; ASCII letters are case-insensitive by default
+min_hr_size_percent = 80  # abort below 80% of the latest successful measured HR run; 0 disables
 hr_fallback_path = "data/hr_feed.csv"  # used only with --allow-local-fallback
 target_path = "data/system_dump.csv"  # relative to this config file
 
@@ -173,6 +178,17 @@ rotation = { max_size_mb = 10, max_files = 30, daily = false }  # size-limited r
 [security]
 hmac_key = ""  # must be set for durable reconciliation; prefer an environment variable
 ```
+
+IDs are trimmed on both feeds. ASCII letters are compared without case by default;
+set `source.id_case_sensitive = true` (or `IDSENTINEL_SOURCE__ID_CASE_SENSITIVE=true`)
+when your ID scheme distinguishes case. Canonical IDs are used in findings.
+Malformed rows are logged with their source, line number, reason, and usable ID.
+An account matching a quarantined row is reported as indeterminate rather than
+orphaned or missing. Rows without a usable ID stop reconciliation.
+The HR size gate compares accepted identity counts with the latest successful run
+that recorded a count. The first measured run establishes the baseline; failed
+runs and pre-upgrade runs without a count are ignored. Dry runs check an existing
+database read-only.
 
 With `daily = false`, log files rotate at `max_size_mb` and retain `max_files`.
 With `daily = true`, files rotate at midnight and retain `max_files`;
@@ -203,6 +219,7 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(idsentinel keygen)"
 | completed_at | End timestamp |
 | status | RUNNING / SUCCESS / FAILED / ABANDONED (stale RUNNING runs are abandoned on startup) |
 | total_violations | Auto-maintained by trigger |
+| hr_identity_count | Accepted HR identities, used as the next run's size baseline (schema v3) |
 
 ### `finding_evidence` — Immutable evidence (UPDATE/DELETE rejected by triggers)
 | Column | Description |
@@ -231,9 +248,10 @@ open refuses the pre-split `compliance_findings` schema to preserve legacy data.
 | Column | Description |
 |--------|-------------|
 | finding_id | PK/FK → finding_evidence |
-| status | OPEN / REVIEW / REMEDIATED |
+| status | OPEN / REVIEW / REMEDIATED / CLOSED |
 | updated_at | Timestamp |
 | updated_by | Actor |
+| closure_reason | Required reason when closed |
 
 ### `finding_status_history` — Status transition audit trail (trigger-maintained)
 | Column | Description |
@@ -242,6 +260,7 @@ open refuses the pre-split `compliance_findings` schema to preserve legacy data.
 | finding_id | FK → finding_evidence |
 | old_status / new_status | Transition |
 | changed_at / changed_by | When and by whom |
+| reason | Closure reason |
 
 ### `violation_history` — Aggregated history (trigger-maintained)
 | Column | Description |

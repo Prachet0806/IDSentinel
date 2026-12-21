@@ -36,6 +36,7 @@ std::string_view toString(FindingStatus fs) noexcept {
         case FindingStatus::Open: return "OPEN";
         case FindingStatus::Review: return "REVIEW";
         case FindingStatus::Remediated: return "REMEDIATED";
+        case FindingStatus::Closed: return "CLOSED";
     }
     return "UNKNOWN";
 }
@@ -67,5 +68,6 @@ FindingStatus findingStatusFromString(std::string_view s) {
     if (s == "OPEN") return FindingStatus::Open;
     if (s == "REVIEW") return FindingStatus::Review;
     if (s == "REMEDIATED") return FindingStatus::Remediated;
+    if (s == "CLOSED") return FindingStatus::Closed;
     throw std::invalid_argument("Unknown finding status: " + std::string(s));
 }

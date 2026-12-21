@@ -133,6 +133,49 @@ constexpr const char* kV2Schema = R"SQL(
     BEFORE DELETE ON run_manifests BEGIN SELECT RAISE(ABORT, 'run manifest is immutable'); END;
 )SQL";
 
+constexpr const char* kV3Schema = R"SQL(
+    ALTER TABLE recon_runs ADD COLUMN hr_identity_count INTEGER CHECK(hr_identity_count >= 0);
+
+    DROP TRIGGER trg_evidence_init_status;
+    DROP TRIGGER trg_status_audit;
+    CREATE TABLE finding_status_new (
+        finding_id INTEGER PRIMARY KEY REFERENCES finding_evidence(finding_id),
+        status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN','REVIEW','REMEDIATED','CLOSED')),
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        closure_reason TEXT,
+        CHECK(status <> 'CLOSED' OR (closure_reason IS NOT NULL AND
+            length(trim(closure_reason)) > 0 AND length(trim(updated_by)) > 0))
+    );
+    INSERT INTO finding_status_new(finding_id,status,updated_at,updated_by)
+        SELECT finding_id,status,updated_at,updated_by FROM finding_status;
+    DROP TABLE finding_status;
+    ALTER TABLE finding_status_new RENAME TO finding_status;
+
+    CREATE TABLE finding_status_history_new (
+        history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        finding_id INTEGER NOT NULL REFERENCES finding_evidence(finding_id),
+        old_status TEXT NOT NULL,
+        new_status TEXT NOT NULL CHECK(new_status IN ('OPEN','REVIEW','REMEDIATED','CLOSED')),
+        changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        changed_by TEXT NOT NULL DEFAULT 'system',
+        reason TEXT
+    );
+    INSERT INTO finding_status_history_new(history_id,finding_id,old_status,new_status,changed_at,changed_by)
+        SELECT history_id,finding_id,old_status,new_status,changed_at,changed_by FROM finding_status_history;
+    DROP TABLE finding_status_history;
+    ALTER TABLE finding_status_history_new RENAME TO finding_status_history;
+    CREATE INDEX idx_status_history_finding ON finding_status_history(finding_id);
+
+    CREATE TRIGGER trg_evidence_init_status AFTER INSERT ON finding_evidence BEGIN
+        INSERT INTO finding_status(finding_id,status) VALUES (NEW.finding_id,'OPEN');
+    END;
+    CREATE TRIGGER trg_status_audit AFTER UPDATE OF status ON finding_status BEGIN
+        INSERT INTO finding_status_history(finding_id,old_status,new_status,changed_by,reason)
+        VALUES (OLD.finding_id,OLD.status,NEW.status,NEW.updated_by,NEW.closure_reason);
+    END;
+)SQL";
+
 } // namespace
 
 Result<void> SchemaManager::exec(sqlite3* db, const std::string& sql, const std::string& context) { // NOLINT(bugprone-easily-swappable-parameters): SQL and context roles are labeled at every call
@@ -253,6 +296,13 @@ Result<void> SchemaManager::migrate(sqlite3* db) { // NOLINT(readability-functio
     // Baseline v1: create everything idempotently, then stamp the version.
     if (auto r = exec(db, kV1Schema, "apply v1 schema"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db, kV2Schema, "apply v2 schema"); r.hasError()) return rollback(r.error());
+    {
+        auto v = currentVersion(db);
+        if (v.hasError()) return rollback(v.error());
+        if (v.value() < 3) {
+            if (auto r = exec(db, kV3Schema, "apply v3 schema"); r.hasError()) return rollback(r.error());
+        }
+    }
     if (auto r = exec(db, kVersionTable, "create schema_version"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db,
             "INSERT OR REPLACE INTO schema_version(version) VALUES (" +

@@ -26,7 +26,8 @@ enum class RunStatus : std::uint8_t {
 enum class FindingStatus : std::uint8_t {
     Open,
     Review,
-    Remediated
+    Remediated,
+    Closed
 };
 
 [[nodiscard]] std::string_view toString(ViolationType v) noexcept;

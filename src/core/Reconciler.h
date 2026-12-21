@@ -4,6 +4,7 @@
 #include "Result.h"
 #include "../persistence/IViolationStore.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <array>
@@ -27,13 +28,21 @@ public:
         size_t orphanCount = 0;
         size_t missingCount = 0;
         size_t driftCount = 0;
+        size_t indeterminateOrphanCount = 0;
+        size_t indeterminateMissingCount = 0;
         bool success = false;
+    };
+
+    struct Exclusions {
+        std::unordered_set<std::string> quarantinedHrIds;
+        std::unordered_set<std::string> quarantinedTargetIds;
     };
 
     Result<ReconciliationResult> runReconciliation(
         const std::unordered_map<std::string, Identity>& hrSource,
         const std::unordered_map<std::string, Identity>& targetSystem,
-        RunMode mode = RunMode::Normal
+        RunMode mode = RunMode::Normal,
+        const Exclusions& exclusions = {}
     );
 
     // Static method for external verification

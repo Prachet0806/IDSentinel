@@ -3,6 +3,7 @@
 #include <core/Identity.h>
 #include <core/Policy.h>
 #include <core/Result.h>
+#include <parsers/CSVParser.h>
 #include <config/Config.h>
 #include <persistence/IViolationStore.h>
 #include <mocks/MockViolationStore.h>
@@ -21,6 +22,7 @@ TEST_CASE("Reconciler seals complete and empty finding sets", "[reconciler][mani
     auto clean = reconciler.runReconciliation(hr, target);
     REQUIRE(clean.hasValue());
     REQUIRE(clean.value().success);
+    REQUIRE(store.latestSuccessfulHrCount().value() == 1);
     auto cleanManifest = store.getRunManifest(clean.value().runId);
     REQUIRE(cleanManifest.hasValue());
     REQUIRE(cleanManifest.value().has_value());
@@ -41,6 +43,12 @@ TEST_CASE("Reconciler seals complete and empty finding sets", "[reconciler][mani
     REQUIRE(manifest.value()->signature == reconciler.manifestSignature(
         withFinding.value().runId, {findings.value()[0].integrityHash}));
     REQUIRE(manifest.value()->signature != reconciler.manifestSignature(withFinding.value().runId, {}));
+    REQUIRE(store.closeFinding(findings.value()[0].findingId, "reviewer", "Resolved").hasValue());
+    auto afterClose = store.queryFindings(withFinding.value().runId, 10, 0);
+    REQUIRE(afterClose.hasValue());
+    REQUIRE(afterClose.value()[0].status == FindingStatus::Closed);
+    REQUIRE(afterClose.value()[0].integrityHash == findings.value()[0].integrityHash);
+    REQUIRE(store.getRunManifest(withFinding.value().runId).value()->signature == manifest.value()->signature);
 }
 
 TEST_CASE("Reconciler - orphan account detection", "[reconciler]") {
@@ -72,6 +80,72 @@ TEST_CASE("Reconciler - orphan account detection", "[reconciler]") {
     REQUIRE(store.wasTransactionStarted() == true);
     REQUIRE(store.wasTransactionCommitted() == true);
     REQUIRE(store.wasTransactionRolledBack() == false);
+}
+
+TEST_CASE("Malformed HR row makes its target account indeterminate", "[reconciler][csv]") {
+    std::string hrCsv;
+    std::string targetCsv;
+    for (int i = 1; i <= 19; ++i) {
+        const std::string row = "E" + std::to_string(i) + ",Employee,IT\n";
+        hrCsv += row;
+        targetCsv += row;
+    }
+    hrCsv += " e123 ,Employee\n";
+    targetCsv += "E123,Employee,IT\n";
+    auto hr = CSVParser::parse(hrCsv);
+    auto target = CSVParser::parse(targetCsv);
+    REQUIRE(hr.hasValue());
+    REQUIRE(target.hasValue());
+    REQUIRE(hr.value().totalRows == 20);
+    REQUIRE(hr.value().malformedRows == 1); // exactly the tolerated 5%
+    REQUIRE(hr.value().quarantinedRows[0].id == "E123");
+
+    MockViolationStore store;
+    Reconciler reconciler(&store);
+    Reconciler::Exclusions exclusions;
+    exclusions.quarantinedHrIds.insert(*hr.value().quarantinedRows[0].id);
+    auto result = reconciler.runReconciliation(hr.value().identities, target.value().identities,
+                                               Reconciler::RunMode::Normal, exclusions);
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().success);
+    REQUIRE(result.value().orphanCount == 0);
+    REQUIRE(result.value().indeterminateOrphanCount == 1);
+    REQUIRE(store.getViolations().empty());
+}
+
+TEST_CASE("Malformed target row makes missing account indeterminate", "[reconciler][csv]") {
+    auto hr = CSVParser::parse("E123,Alice,IT\n");
+    auto target = CSVParser::parse("e123 ,Alice\nE999,Bob,HR\n");
+    REQUIRE(hr.hasValue());
+    REQUIRE(target.hasValue());
+    REQUIRE(target.value().quarantinedRows[0].id == "E123");
+
+    MockViolationStore store;
+    Reconciler reconciler(&store);
+    Reconciler::Exclusions exclusions;
+    exclusions.quarantinedTargetIds.insert(*target.value().quarantinedRows[0].id);
+    auto result = reconciler.runReconciliation(hr.value().identities, target.value().identities,
+                                               Reconciler::RunMode::Normal, exclusions);
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().missingCount == 0);
+    REQUIRE(result.value().indeterminateMissingCount == 1);
+    REQUIRE(result.value().orphanCount == 1);
+    REQUIRE(store.getViolations().size() == 1);
+    REQUIRE(store.getViolations()[0].userId == "E999");
+}
+
+TEST_CASE("Normalized HR and target IDs match without false findings", "[reconciler][csv]") {
+    auto hr = CSVParser::parse(" E123 ,Alice,IT\n");
+    auto target = CSVParser::parse("e123 ,Alice,IT\n");
+    REQUIRE(hr.hasValue());
+    REQUIRE(target.hasValue());
+    MockViolationStore store;
+    Reconciler reconciler(&store);
+    auto result = reconciler.runReconciliation(hr.value().identities, target.value().identities);
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().orphanCount == 0);
+    REQUIRE(result.value().missingCount == 0);
+    REQUIRE(store.getViolations().empty());
 }
 
 TEST_CASE("Reconciler - missing account detection", "[reconciler]") {

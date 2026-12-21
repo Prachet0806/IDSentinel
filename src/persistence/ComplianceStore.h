@@ -37,6 +37,8 @@ public:
         const std::string& runId, int limit, int offset) override;
     Result<int> countFindings(const std::string& runId) override;
     Result<std::optional<RunManifest>> getRunManifest(const std::string& runId) override;
+    Result<std::optional<size_t>> latestSuccessfulHrCount();
+    Result<void> closeFinding(int findingId, const std::string& actor, const std::string& reason);
 
 private:
     sqlite3* db_ = nullptr;

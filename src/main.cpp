@@ -31,6 +31,8 @@ int main(int argc, char* argv[]) {
             return runKeygen(opts);
         case CLIOptions::Command::Verify:
             return runVerify(opts);
+        case CLIOptions::Command::Close:
+            return runClose(opts);
     }
 
     return 1;

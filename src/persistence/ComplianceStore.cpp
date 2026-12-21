@@ -3,6 +3,8 @@
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 #include <array>
+#include <limits>
+#include <cstdint>
 
 namespace {
 constexpr int kDetectedAtBindIndex = 6; // NOLINT(readability-magic-numbers): sixth INSERT parameter
@@ -148,7 +150,10 @@ Result<void> ComplianceStore::openReadOnly() {
 }
 
 Result<void> ComplianceStore::startRun(const RunRecord& record) {
-    const char* sql = "INSERT INTO recon_runs (run_id, source_system, target_system, status) VALUES (?, ?, ?, 'RUNNING');";
+    const char* sql = "INSERT INTO recon_runs (run_id, source_system, target_system, status, hr_identity_count) VALUES (?, ?, ?, 'RUNNING', ?);";
+    if (record.hrIdentityCount && *record.hrIdentityCount > static_cast<size_t>((std::numeric_limits<sqlite3_int64>::max)())) {
+        return Result<void>::err(Error{"VALIDATION", "HR identity count exceeds SQLite integer range"});
+    }
     sqlite3_stmt* stmt = nullptr;
 
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
@@ -160,6 +165,10 @@ Result<void> ComplianceStore::startRun(const RunRecord& record) {
     if (auto r = bindText(stmt, 1, record.runId); r.hasError()) { cleanup(); return r; }
     if (auto r = bindText(stmt, 2, record.sourceSystem); r.hasError()) { cleanup(); return r; }
     if (auto r = bindText(stmt, 3, record.targetSystem); r.hasError()) { cleanup(); return r; }
+    const int countRc = record.hrIdentityCount
+        ? sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(*record.hrIdentityCount))
+        : sqlite3_bind_null(stmt, 4);
+    if (countRc != SQLITE_OK) { cleanup(); return Result<void>::err(Error{"SQLITE_BIND", sqlite3_errmsg(db_)}); }
 
     int rc = sqlite3_step(stmt);
     cleanup();
@@ -355,9 +364,17 @@ Result<RunInfo> ComplianceStore::getRun(const std::string& runId) {
 Result<std::vector<FindingView>> ComplianceStore::queryFindings(
     const std::string& runId, int limit, int offset
 ) {
-    const char* sql =
+    auto version = SchemaManager::currentVersion(db_);
+    if (version.hasError()) return Result<std::vector<FindingView>>::err(version.error());
+    const char* sql = version.value() >= 3 ?
         "SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
-        " e.detected_at, s.status, e.integrity_hash"
+        " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, s.closure_reason"
+        " FROM finding_evidence e"
+        " JOIN finding_status s ON s.finding_id = e.finding_id"
+        " WHERE e.run_id = ?"
+        " ORDER BY e.finding_id LIMIT ? OFFSET ?;" :
+        "SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
+        " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, NULL"
         " FROM finding_evidence e"
         " JOIN finding_status s ON s.finding_id = e.finding_id"
         " WHERE e.run_id = ?"
@@ -393,6 +410,9 @@ Result<std::vector<FindingView>> ComplianceStore::queryFindings(
             return Result<std::vector<FindingView>>::err(Error{ "DATA_CORRUPT", e.what() });
         }
         f.integrityHash = columnText(stmt, 7); // NOLINT(readability-magic-numbers): SQL projection column index
+        f.statusUpdatedAt = columnText(stmt, 8); // NOLINT(readability-magic-numbers): SQL projection column index
+        f.statusUpdatedBy = columnText(stmt, 9); // NOLINT(readability-magic-numbers): SQL projection column index
+        f.closureReason = columnText(stmt, 10); // NOLINT(readability-magic-numbers): SQL projection column index
         findings.emplace_back(std::move(f));
     }
     cleanup();
@@ -462,4 +482,90 @@ Result<std::optional<RunManifest>> ComplianceStore::getRunManifest(const std::st
     RunManifest manifest{sqlite3_column_int(stmt, 0), columnText(stmt, 1)};
     sqlite3_finalize(stmt);
     return Result<std::optional<RunManifest>>::ok(std::move(manifest));
+}
+
+Result<std::optional<size_t>> ComplianceStore::latestSuccessfulHrCount() {
+    auto version = SchemaManager::currentVersion(db_);
+    if (version.hasError()) return Result<std::optional<size_t>>::err(version.error());
+    if (version.value() < 3) return Result<std::optional<size_t>>::ok(std::nullopt);
+    const char* sql =
+        "SELECT hr_identity_count FROM recon_runs"
+        " WHERE status='SUCCESS' AND hr_identity_count > 0"
+        " ORDER BY completed_at DESC, rowid DESC LIMIT 1;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return Result<std::optional<size_t>>::err(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return Result<std::optional<size_t>>::ok(std::nullopt);
+    }
+    if (rc != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return Result<std::optional<size_t>>::err(Error{"SQLITE_EXEC", sqlite3_errmsg(db_)});
+    }
+    const sqlite3_int64 count = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (count < 0 || static_cast<std::uint64_t>(count) > (std::numeric_limits<size_t>::max)())
+        return Result<std::optional<size_t>>::err(Error{"DATA_CORRUPT", "Invalid previous HR identity count"});
+    return Result<std::optional<size_t>>::ok(static_cast<size_t>(count));
+}
+
+Result<void> ComplianceStore::closeFinding( // NOLINT(readability-function-cognitive-complexity): transactional closure validates each step and rolls back on error
+    int findingId, const std::string& actor, const std::string& reason) { // NOLINT(bugprone-easily-swappable-parameters): actor and reason have distinct validated roles
+    if (findingId <= 0 || actor.find_first_not_of(" \t\r\n") == std::string::npos ||
+        reason.find_first_not_of(" \t\r\n") == std::string::npos) {
+        return Result<void>::err(Error{"VALIDATION", "Finding ID, actor, and reason are required"});
+    }
+    if (inTransaction_) return Result<void>::err(Error{"TRANSACTION", "Transaction already in progress"});
+    if (auto r = execSimple("BEGIN IMMEDIATE;", "Begin finding closure"); r.hasError()) return r;
+    inTransaction_ = true;
+    const auto fail = [&](const Error& error) {
+        if (auto rollback = rollbackTransaction(); rollback.hasError())
+            SPDLOG_ERROR("Finding closure rollback failed: {}", rollback.error().message);
+        return Result<void>::err(error);
+    };
+
+    const char* lookupSql =
+        "SELECT s.status, r.status FROM finding_status s"
+        " JOIN finding_evidence e ON e.finding_id=s.finding_id"
+        " JOIN recon_runs r ON r.run_id=e.run_id WHERE s.finding_id=?;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, lookupSql, -1, &stmt, nullptr) != SQLITE_OK)
+        return fail(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
+    if (auto r = bindInt(stmt, 1, findingId); r.hasError()) {
+        sqlite3_finalize(stmt);
+        return fail(r.error());
+    }
+    const int lookupRc = sqlite3_step(stmt);
+    std::string status;
+    std::string runStatus;
+    if (lookupRc == SQLITE_ROW) {
+        status = columnText(stmt, 0);
+        runStatus = columnText(stmt, 1);
+    }
+    sqlite3_finalize(stmt);
+    if (lookupRc == SQLITE_DONE) return fail(Error{"FINDING_NOT_FOUND", "Finding not found"});
+    if (lookupRc != SQLITE_ROW) return fail(Error{"SQLITE_EXEC", sqlite3_errmsg(db_)});
+    if (runStatus != "SUCCESS") return fail(Error{"FINDING_RUN_NOT_SUCCESS", "Only findings from successful runs can be closed"});
+    if (status == "CLOSED") return fail(Error{"FINDING_ALREADY_CLOSED", "Finding is already closed"});
+
+    const char* updateSql =
+        "UPDATE finding_status SET status='CLOSED', updated_at=CURRENT_TIMESTAMP,"
+        " updated_by=?, closure_reason=? WHERE finding_id=? AND status<>'CLOSED';";
+    if (sqlite3_prepare_v2(db_, updateSql, -1, &stmt, nullptr) != SQLITE_OK)
+        return fail(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
+    auto actorBind = bindText(stmt, 1, actor);
+    auto reasonBind = bindText(stmt, 2, reason);
+    auto idBind = bindInt(stmt, 3, findingId);
+    if (actorBind.hasError() || reasonBind.hasError() || idBind.hasError()) {
+        sqlite3_finalize(stmt);
+        return fail(actorBind.hasError() ? actorBind.error() : reasonBind.hasError() ? reasonBind.error() : idBind.error());
+    }
+    const int updateRc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (updateRc != SQLITE_DONE) return fail(Error{"SQLITE_EXEC", sqlite3_errmsg(db_)});
+    if (sqlite3_changes(db_) != 1) return fail(Error{"FINDING_CONFLICT", "Finding status changed before closure"});
+    if (auto r = commitTransaction(); r.hasError()) return fail(r.error());
+    return Result<void>::ok();
 }

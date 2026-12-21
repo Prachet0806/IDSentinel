@@ -169,6 +169,16 @@ Result<void> applyEnvOverrides(Config& cfg) { // NOLINT(readability-function-cog
         if (r.hasError()) return Result<void>::err(r.error());
         cfg.source.maxFileAgeHours = r.value();
     }
+    if (auto v = getEnv("IDSENTINEL_SOURCE__ID_CASE_SENSITIVE"); !v.empty()) {
+        auto r = parseEnvBool(v, "id_case_sensitive");
+        if (r.hasError()) return Result<void>::err(r.error());
+        cfg.source.idCaseSensitive = r.value();
+    }
+    if (auto v = getEnv("IDSENTINEL_SOURCE__MIN_HR_SIZE_PERCENT"); !v.empty()) {
+        auto r = parseEnvInteger<int>(v, "min_hr_size_percent");
+        if (r.hasError()) return Result<void>::err(r.error());
+        cfg.source.minHrSizePercent = r.value();
+    }
     if (auto v = getEnv("IDSENTINEL_SOURCE__HR_FALLBACK_PATH"); !v.empty()) cfg.source.hrFallbackPath = expandPath(v);
     if (auto v = getEnv("IDSENTINEL_SOURCE__TARGET_PATH"); !v.empty()) cfg.source.targetPath = expandPath(v);
 
@@ -298,9 +308,12 @@ Result<void> parseConfig(const toml::table& tbl, Config& cfg) { // NOLINT(readab
     }
     if (auto src = tbl["source"]; src && src.is_table()) {
         auto& srcTbl = *src.as_table();
-        if (auto r = checkFields(srcTbl, {{"max_file_age_hours", 'i'},
+        if (auto r = checkFields(srcTbl, {{"max_file_age_hours", 'i'}, {"id_case_sensitive", 'b'},
+              {"min_hr_size_percent", 'i'},
               {"hr_fallback_path", 's'}, {"target_path", 's'}}, "source"); r.hasError()) return r;
         cfg.source.maxFileAgeHours = getValueOr(srcTbl, "max_file_age_hours", cfg.source.maxFileAgeHours);
+        cfg.source.idCaseSensitive = getValueOr(srcTbl, "id_case_sensitive", cfg.source.idCaseSensitive);
+        cfg.source.minHrSizePercent = getValueOr(srcTbl, "min_hr_size_percent", cfg.source.minHrSizePercent);
         if (auto p = srcTbl["hr_fallback_path"]; p) cfg.source.hrFallbackPath = p.value_or("");
         if (auto p = srcTbl["target_path"]; p) cfg.source.targetPath = p.value_or("");
     }
@@ -365,6 +378,8 @@ Result<void> validateConfig(const Config& cfg) { // NOLINT(readability-function-
     if (cfg.network.maxRetries > 10) return Result<void>::err(Error{ "CONFIG", "network.max_retries must be <= 10" });
     if (cfg.database.busyTimeoutMs < 0) return Result<void>::err(Error{ "CONFIG", "database.busy_timeout_ms must be >= 0" });
     if (cfg.source.maxFileAgeHours < 0) return Result<void>::err(Error{ "CONFIG", "source.max_file_age_hours must be >= 0" });
+    if (cfg.source.minHrSizePercent < 0 || cfg.source.minHrSizePercent > 100)
+        return Result<void>::err(Error{"CONFIG", "source.min_hr_size_percent must be between 0 and 100"});
     if (cfg.logging.maxFileSizeMb == 0 || cfg.logging.maxFileSizeMb > kMaxLogSizeMb ||
         cfg.logging.maxFiles == 0 || cfg.logging.maxFiles > kMaxLogFiles) {
         return Result<void>::err(Error{"CONFIG", "logging rotation limits out of range"});

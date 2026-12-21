@@ -35,6 +35,68 @@ TEST_CASE("ComplianceStore - startRun and completeRun", "[compliance_store]") {
     REQUIRE(r.hasValue());
 }
 
+TEST_CASE("ComplianceStore uses latest successful measured HR count", "[compliance_store]") {
+    ComplianceStore store(":memory:");
+    REQUIRE(store.init().hasValue());
+    REQUIRE_FALSE(store.latestSuccessfulHrCount().value().has_value());
+    REQUIRE(store.startRun(RunRecord{"OLD", "HR_API", "TARGET_SYSTEM"}).hasValue());
+    REQUIRE(store.completeRun("OLD", RunStatus::Success).hasValue());
+    REQUIRE_FALSE(store.latestSuccessfulHrCount().value().has_value());
+    REQUIRE(store.startRun(RunRecord{"GOOD", "HR_API", "TARGET_SYSTEM", size_t{100}}).hasValue());
+    REQUIRE(store.completeRun("GOOD", RunStatus::Success).hasValue());
+    REQUIRE(store.startRun(RunRecord{"FAILED", "HR_API", "TARGET_SYSTEM", size_t{10}}).hasValue());
+    REQUIRE(store.completeRun("FAILED", RunStatus::Failed).hasValue());
+    auto count = store.latestSuccessfulHrCount();
+    REQUIRE(count.hasValue());
+    REQUIRE(count.value() == 100);
+}
+
+TEST_CASE("ComplianceStore closes finding with an auditable reason", "[compliance_store]") {
+    auto dbPath = tempDb("close_finding");
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.init().hasValue());
+        REQUIRE(store.startRun(RunRecord{"RUN_CLOSE", "HR_API", "TARGET_SYSTEM", size_t{1}}).hasValue());
+        REQUIRE(store.logViolation(ViolationRecord{"E123", ViolationType::OrphanAccount, Severity::Critical},
+                                   "RUN_CLOSE", "original-hash").hasValue());
+        REQUIRE(store.completeRun("RUN_CLOSE", RunStatus::Success).hasValue());
+        auto before = store.queryFindings("RUN_CLOSE", 10, 0);
+        REQUIRE(before.hasValue());
+        const int findingId = before.value()[0].findingId;
+        REQUIRE(store.closeFinding(findingId, "reviewer", "HR source corrected").hasValue());
+        auto after = store.queryFindings("RUN_CLOSE", 10, 0);
+        REQUIRE(after.hasValue());
+        REQUIRE(after.value()[0].status == FindingStatus::Closed);
+        REQUIRE(after.value()[0].statusUpdatedBy == "reviewer");
+        REQUIRE(after.value()[0].closureReason == "HR source corrected");
+        REQUIRE(after.value()[0].integrityHash == "original-hash");
+        REQUIRE(store.closeFinding(findingId, "reviewer", "again").error().code == "FINDING_ALREADY_CLOSED");
+        REQUIRE(store.closeFinding(999999, "reviewer", "unknown").error().code == "FINDING_NOT_FOUND");
+        REQUIRE(store.closeFinding(findingId, "reviewer", "  ").error().code == "VALIDATION");
+        REQUIRE(store.startRun(RunRecord{"RUN_FAILED", "HR_API", "TARGET_SYSTEM"}).hasValue());
+        REQUIRE(store.logViolation(ViolationRecord{"E999", ViolationType::OrphanAccount, Severity::High},
+                                   "RUN_FAILED", "failed-hash").hasValue());
+        REQUIRE(store.completeRun("RUN_FAILED", RunStatus::Failed).hasValue());
+        const int failedFinding = store.queryFindings("RUN_FAILED", 10, 0).value()[0].findingId;
+        REQUIRE(store.closeFinding(failedFinding, "reviewer", "invalid run").error().code == "FINDING_RUN_NOT_SUCCESS");
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db,
+        "SELECT old_status,new_status,changed_by,reason FROM finding_status_history;", -1, &stmt, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(stmt) == SQLITE_ROW);
+    REQUIRE(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0))) == "OPEN");
+    REQUIRE(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1))) == "CLOSED");
+    REQUIRE(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2))) == "reviewer");
+    REQUIRE(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3))) == "HR source corrected");
+    REQUIRE(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}
+
 TEST_CASE("ComplianceStore - completeRun on missing run fails", "[compliance_store]") {
     std::filesystem::path dbPath = ":memory:";
     ComplianceStore store(dbPath);

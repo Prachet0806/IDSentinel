@@ -84,6 +84,20 @@ TEST_CASE("CSVParser::parse - duplicate IDs tracked", "[csv]") {
     REQUIRE(parseResult.duplicateRows == 1);
 }
 
+TEST_CASE("CSVParser normalizes IDs before duplicate detection", "[csv]") {
+    auto result = CSVParser::parse(" E123 ,Alice,IT\ne123 ,Bob,HR\n");
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().identities.size() == 1);
+    REQUIRE(result.value().identities.at("E123").id == "E123");
+    REQUIRE(result.value().duplicateRows == 1);
+
+    auto caseSensitive = CSVParser::parse(" E123 ,Alice,IT\ne123 ,Bob,HR\n", true);
+    REQUIRE(caseSensitive.hasValue());
+    REQUIRE(caseSensitive.value().identities.size() == 2);
+    REQUIRE(caseSensitive.value().identities.contains("E123"));
+    REQUIRE(caseSensitive.value().identities.contains("e123"));
+}
+
 TEST_CASE("CSVParser::parse - malformed rows tracked", "[csv]") {
     std::string csv = "101,Alice,Engineering\n102,Bob\n103,Charlie,Marketing,Extra\n";
     auto result = CSVParser::parse(csv);
@@ -94,6 +108,24 @@ TEST_CASE("CSVParser::parse - malformed rows tracked", "[csv]") {
     REQUIRE(parseResult.validRows == 2);
     REQUIRE(parseResult.malformedRows == 1);
     REQUIRE(parseResult.duplicateRows == 0);
+    REQUIRE(parseResult.quarantinedRows.size() == 1);
+    REQUIRE(parseResult.quarantinedRows[0].rowNumber == 2);
+    REQUIRE(parseResult.quarantinedRows[0].id == "102");
+}
+
+TEST_CASE("CSVParser identifies quarantined IDs with reordered headers", "[csv]") {
+    auto result = CSVParser::parse("id,department,name\nE123,IT,Alice\ne124 ,IT\n");
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().quarantinedRows.size() == 1);
+    REQUIRE(result.value().quarantinedRows[0].id == "E124");
+
+    auto shortRow = CSVParser::parse("department,name,id\nIT,Alice,E123\nIT,Bob\n");
+    REQUIRE(shortRow.hasValue());
+    REQUIRE_FALSE(shortRow.value().quarantinedRows[0].id);
+
+    auto blankId = CSVParser::parse("department,name,id\nIT,Alice,E123\nIT,Bob, \n");
+    REQUIRE(blankId.hasValue());
+    REQUIRE_FALSE(blankId.value().quarantinedRows[0].id);
 }
 
 TEST_CASE("CSVParser::parseStream - callback invoked per row", "[csv]") {

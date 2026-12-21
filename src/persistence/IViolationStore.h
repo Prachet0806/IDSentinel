@@ -2,11 +2,14 @@
 #include "core/Result.h"
 #include "core/Policy.h"
 #include <string>
+#include <optional>
+#include <cstddef>
 
 struct RunRecord {
     std::string runId;
     std::string sourceSystem;
     std::string targetSystem;
+    std::optional<size_t> hrIdentityCount;
 };
 
 struct ViolationRecord {
