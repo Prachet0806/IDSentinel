@@ -37,7 +37,8 @@ flowchart LR
 * **Policy-Driven** — Configurable severity levels (CRITICAL/HIGH/MEDIUM/LOW) for orphan, missing, and drift findings
 * **Failure-Aware** — Invalid sources trigger hard stop; transaction rollback on any error; single-writer process lock
 * **Structured Logging** — Escaped JSON or text output; file logging is opt-in, with rotation support (spdlog)
-* **Modern CLI** — Subcommands: `reconcile`, `inspect`, `verify`, `config`, `keygen` (CLI11)
+* **Run Comparison** — Each run reports what is new, ongoing or resolved since the previous successful run; known findings can be accepted until a date
+* **Modern CLI** — Subcommands: `reconcile`, `runs`, `inspect`, `accept`, `close`, `verify`, `config`, `keygen` (CLI11)
 * **TOML Configuration** — Hierarchical config with environment variable overrides
 * **Cross-Platform** — Linux, macOS, Windows (vcpkg for dependencies)
 
@@ -118,11 +119,29 @@ export IDSENTINEL_NETWORK__HR_FEED_URL="https://your-hr.example.com/feed.csv"
 export IDSENTINEL_SECURITY__HMAC_KEY="$(./build/bin/IDSentinel keygen)"
 ./build/bin/IDSentinel reconcile
 
+# Scheduled use: exit code 2 if any unaccepted finding is HIGH or CRITICAL
+./build/bin/IDSentinel reconcile --fail-on high
+
 # Dry-run: preview violations without writing to DB
 ./build/bin/IDSentinel reconcile --dry-run
 
+# List recent runs, newest first
+./build/bin/IDSentinel runs --limit 20
+
 # Inspect a specific run (paginated; run-not-found exits 1)
 ./build/bin/IDSentinel inspect --run-id RUN_abc123 --format json --limit 50 --offset 0
+
+# Only what changed: new, ongoing, resolved or unjudged
+./build/bin/IDSentinel inspect --run-id RUN_abc123 --change new
+
+# Export all findings of a run for a spreadsheet
+./build/bin/IDSentinel inspect --run-id RUN_abc123 --format csv > findings.csv
+
+# Accept a known finding, in this and later runs, through a date (UTC)
+./build/bin/IDSentinel accept --finding-id 42 --by reviewer@example.com --reason "Service account" --until 2027-06-30
+
+# End that exception early
+./build/bin/IDSentinel accept --finding-id 42 --by reviewer@example.com --reason "Account removed" --withdraw
 
 # Verify the signed run manifest and all finding hashes
 ./build/bin/IDSentinel verify --run-id RUN_abc123
@@ -139,6 +158,15 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(./build/bin/IDSentinel keygen)"
 # Generate HMAC key for integrity hashes
 ./build/bin/IDSentinel keygen
 ```
+
+`reconcile` exits with 0 when the run succeeded, 1 on an error, and 2 when the run
+succeeded but `--fail-on` matched. Without `--fail-on`, findings do not change the exit code.
+
+A run is compared with the successful run before it, by user ID and violation type.
+`UNJUDGED` means the earlier finding could not be checked because its source row was
+malformed. An exception applies while the account, violation type and detail stay the
+same; if the detail changes, the finding counts again. `close` affects one finding in one
+run; use `accept` for something that will keep coming back.
 
 ### Configuration
 
@@ -251,7 +279,7 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(idsentinel keygen)"
 `verify` requires a successful run, a manifest, and the original HMAC key. Runs
 from older schemas without a manifest are reported as unverifiable. A writable
 open refuses the pre-split `compliance_findings` schema to preserve legacy data.
-The first `reconcile` or `close` with this version upgrades the database to schema v4,
+The first `reconcile`, `close` or `accept` with this version upgrades the database to schema v5,
 which older binaries refuse to open. Back up the database first.
 
 ### `finding_status` — Mutable workflow state (one row per finding)
@@ -272,6 +300,22 @@ which older binaries refuse to open. Back up the database first.
 | changed_at / changed_by | When and by whom |
 | reason | Closure reason |
 
+### `accepted_exceptions` — Accepted findings (append-only, schema v5)
+| Column | Description |
+|--------|-------------|
+| finding_id | The finding that was accepted |
+| user_id / violation_type / detail | What later findings must match |
+| accepted_by / reason / accepted_at | Who, why and when |
+| expires_on | Last day it applies (UTC); NULL withdraws an earlier exception |
+
+The newest matching row wins. Exceptions are not covered by the run signature.
+
+### `unjudged_accounts` — IDs a run could not judge (schema v5)
+| Column | Description |
+|--------|-------------|
+| run_id | FK → recon_runs |
+| user_id | ID whose source row was malformed |
+
 ### `violation_history` — Aggregated history (view over `finding_evidence` since schema v4)
 | Column | Description |
 |--------|-------------|
@@ -281,7 +325,7 @@ which older binaries refuse to open. Back up the database first.
 | last_detected | Most recent |
 | occurrence_count | Number of findings |
 
-Indexes: `idx_evidence_run`, `idx_evidence_user`, `idx_evidence_type`, `idx_status_history_finding`
+Indexes: `idx_evidence_run`, `idx_evidence_account`, `idx_evidence_type`, `idx_status_history_finding`, `idx_exceptions_account`
 
 ---
 
@@ -388,7 +432,7 @@ doxygen Doxyfile
 ## Roadmap
 
 * [x] Attribute drift detection (name/department mismatch)
-* [ ] Delta reconciliation between runs
+* [x] Delta reconciliation between runs
 * [ ] Remediation connector (disable orphan accounts via API)
 * [ ] Multi-tenancy support
 * [ ] Prometheus metrics endpoint

@@ -107,6 +107,85 @@ bool reportQuarantine(const std::string& source, const CSVParseResult& parsed,
     }
     return safe;
 }
+
+std::string_view changeName(FindingChange change) {
+    switch (change) {
+        case FindingChange::Any: return "";
+        case FindingChange::New: return "NEW";
+        case FindingChange::Ongoing: return "ONGOING";
+        case FindingChange::Resolved: return "RESOLVED";
+        case FindingChange::Unjudged: return "UNJUDGED";
+    }
+    return "";
+}
+
+FindingChange changeFilter(const std::string& name) {
+    if (name == "new") return FindingChange::New;
+    if (name == "ongoing") return FindingChange::Ongoing;
+    if (name == "resolved") return FindingChange::Resolved;
+    if (name == "unjudged") return FindingChange::Unjudged;
+    return FindingChange::Any;
+}
+
+// Prints how the run differs from the previous one. Returns the exit code:
+// 0, 1 when the comparison failed, or 2 when --fail-on matched.
+int reportChanges(ComplianceStore& store, const std::string& runId, const std::string& failOn) { // NOLINT(bugprone-easily-swappable-parameters): a run ID and a severity name
+    constexpr int kFindingsExitCode = 2;
+    const auto previous = store.previousSuccessfulRun(runId);
+    const auto total = store.countFindings(runId);
+    const auto unaccepted = store.countUnaccepted(runId, Severity::Low);
+    if (previous.hasError() || total.hasError() || unaccepted.hasError()) {
+        std::cerr << "The run was saved, but comparing it with the previous run failed.\n";
+        return 1;
+    }
+    std::cout << "\nCompared with: " << previous.value().value_or("(no earlier successful run)") << "\n";
+    for (const auto change : {FindingChange::New, FindingChange::Ongoing, FindingChange::Resolved, FindingChange::Unjudged}) {
+        const auto count = store.countChanges(runId, change);
+        if (count.hasError()) {
+            std::cerr << "The run was saved, but comparing it failed: " << count.error().message << "\n";
+            return 1;
+        }
+        std::cout << "  " << changeName(change) << ": " << count.value() << "\n";
+    }
+    std::cout << "  Accepted exceptions: " << total.value() - unaccepted.value() << "\n";
+    if (failOn.empty()) return 0;
+
+    const auto severity = parseSeverity(failOn);
+    const auto matching = severity.hasError() ? Result<int>::err(severity.error()) : store.countUnaccepted(runId, severity.value());
+    if (matching.hasError()) {
+        std::cerr << "Could not evaluate --fail-on: " << matching.error().message << "\n";
+        return 1;
+    }
+    if (matching.value() == 0) return 0;
+    std::cout << matching.value() << " finding(s) at or above " << toString(severity.value()) << " are not accepted.\n";
+    return kFindingsExitCode;
+}
+
+std::string csvField(const std::string& value) {
+    // Spreadsheets run cells that start like a formula; feed text must not.
+    const bool formula = !value.empty() && std::string_view("=+-@\t\r").find(value.front()) != std::string_view::npos;
+    std::string out = formula ? "\"'" : "\"";
+    for (const char c : value) {
+        if (c == '"') out += '"';
+        out += c;
+    }
+    return out + '"';
+}
+
+void printCsv(const std::vector<FindingView>& findings) {
+    std::cout << "finding_id,run_id,user_id,violation_type,severity,detail,detected_at,change,status,"
+                 "status_updated_by,closure_reason,accepted_until,accepted_by,acceptance_reason\n";
+    for (const auto& f : findings) {
+        std::cout << f.findingId;
+        for (const std::string& value : {f.runId, f.userId, std::string(toString(f.type)), std::string(toString(f.severity)),
+                                         f.detail, f.detectedAt, std::string(f.change ? changeName(*f.change) : ""),
+                                         std::string(toString(f.status)), f.statusUpdatedBy, f.closureReason,
+                                         f.acceptedUntil, f.acceptedBy, f.acceptanceReason}) {
+            std::cout << ',' << csvField(value);
+        }
+        std::cout << "\n";
+    }
+}
 }
 
 Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-function-cognitive-complexity): one straight-line block per subcommand; no nesting to extract
@@ -116,7 +195,10 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
     constexpr int kHmacKeyBits = 256; // NOLINT(readability-magic-numbers): HMAC-SHA256 key size
 
     auto* reconcile = app.add_subcommand("reconcile", "Run identity reconciliation (default)");
-    reconcile->add_flag("--dry-run", opts.dryRun, "Preview violations without writing to database");
+    auto* dryRun = reconcile->add_flag("--dry-run", opts.dryRun, "Preview violations without writing to database");
+    reconcile->add_option("--fail-on", opts.failOn,
+                          "Exit with code 2 if any finding of this severity or higher is not accepted: low, medium, high, critical")
+        ->check(CLI::IsMember({"low", "medium", "high", "critical"}, CLI::ignore_case))->excludes(dryRun);
     reconcile->add_flag("--allow-empty-target", opts.allowEmptyTarget,
                         "Allow empty target source (WARNING: may produce mass false-positive missing accounts)");
     reconcile->add_flag("--allow-local-fallback", opts.allowLocalFallback,
@@ -125,8 +207,10 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
 
     auto* inspect = app.add_subcommand("inspect", "Inspect reconciliation run results");
     inspect->add_option("--run-id", opts.runId, "Run ID to inspect")->required();
-    inspect->add_option("--format", opts.inspectFormat, "Output format: table, json")->check(CLI::IsMember({"table", "json"}));
-    inspect->add_option("--limit", opts.inspectLimit, "Max findings per page")->check(CLI::Range(1, kMaxInspectLimit));
+    inspect->add_option("--format", opts.inspectFormat, "Output format: table, json, csv")->check(CLI::IsMember({"table", "json", "csv"}));
+    inspect->add_option("--change", opts.inspectChange, "Only findings that are: new, ongoing, resolved, unjudged")
+        ->check(CLI::IsMember({"new", "ongoing", "resolved", "unjudged"}));
+    auto* inspectLimit = inspect->add_option("--limit", opts.inspectLimit, "Max findings per page (csv: all by default)")->check(CLI::Range(1, kMaxInspectLimit));
     inspect->add_option("--offset", opts.inspectOffset, "Findings page offset")->check(CLI::NonNegativeNumber);
     inspect->add_option("--config", opts.configPath, "Path to config file");
 
@@ -149,6 +233,20 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
     close->add_option("--reason", opts.closeReason, "Reason for closure")->required();
     close->add_option("--config", opts.configPath, "Path to config file");
 
+    auto* accept = app.add_subcommand("accept", "Accept a known finding until a date, in this and later runs");
+    accept->add_option("--finding-id", opts.findingId, "Finding ID to accept")
+        ->required()->check(CLI::Range(1, (std::numeric_limits<int>::max)()));
+    accept->add_option("--by", opts.closeActor, "Operator or reviewer identity")->required();
+    accept->add_option("--reason", opts.closeReason, "Reason for the exception")->required();
+    accept->add_option("--until", opts.acceptUntil, "Last day the exception applies (UTC, YYYY-MM-DD)");
+    accept->add_flag("--withdraw", opts.withdraw, "End an earlier exception instead");
+    accept->add_option("--config", opts.configPath, "Path to config file");
+
+    auto* runs = app.add_subcommand("runs", "List recent runs, newest first");
+    runs->add_option("--limit", opts.runsLimit, "Max runs to list")->check(CLI::Range(1, kMaxInspectLimit));
+    runs->add_option("--format", opts.inspectFormat, "Output format: table, json")->check(CLI::IsMember({"table", "json"}));
+    runs->add_option("--config", opts.configPath, "Path to config file");
+
     // Also accepted before the subcommand. Not set_config(): that is CLI11's own option file.
     app.add_option("--config", opts.configPath, "Path to config file");
     app.require_subcommand(0, 1);
@@ -167,6 +265,9 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
         return Result<CLIOptions>::err(Error{ "CLI_PARSE_EXCEPTION", "Unknown exception during CLI parsing" });
     }
 
+    // An export must not stop at a page boundary unnoticed. SQLite reads -1 as no limit.
+    if (opts.inspectFormat == "csv" && inspectLimit->count() == 0) opts.inspectLimit = -1;
+
     if (app.get_subcommands().empty()) {
         opts.command = CLIOptions::Command::Reconcile;
     } else {
@@ -177,6 +278,8 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
         else if (cmd == "keygen") opts.command = CLIOptions::Command::Keygen;
         else if (cmd == "verify") opts.command = CLIOptions::Command::Verify;
         else if (cmd == "close") opts.command = CLIOptions::Command::Close;
+        else if (cmd == "accept") opts.command = CLIOptions::Command::Accept;
+        else if (cmd == "runs") opts.command = CLIOptions::Command::Runs;
     }
 
     return Result<CLIOptions>::ok(opts);
@@ -480,7 +583,8 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
               << "  Status: " << (res.success ? "SUCCESS" : "FAILED") << "\n";
     if (opts.dryRun) std::cout << "\n[DRY-RUN] No changes written to database.\n";
 
-    return res.success ? 0 : 1;
+    if (!res.success) return 1;
+    return store ? reportChanges(*store, res.runId, opts.failOn) : 0;
 }
 
 int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitive-complexity): sequential load then two flat output formats
@@ -520,21 +624,24 @@ int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitiv
     }
     const RunInfo& run = runResult.value();
 
-    auto countResult = query.countFindings(opts.runId);
+    const FindingChange change = changeFilter(opts.inspectChange);
+    auto countResult = store.countChanges(opts.runId, change);
     if (countResult.hasError()) {
         SPDLOG_ERROR("Failed to count findings: {}", countResult.error().message);
         return 1;
     }
     int total = countResult.value();
 
-    auto findingsResult = query.queryFindings(opts.runId, opts.inspectLimit, opts.inspectOffset);
+    auto findingsResult = store.queryChanges(opts.runId, change, opts.inspectLimit, opts.inspectOffset);
     if (findingsResult.hasError()) {
         SPDLOG_ERROR("Failed to query findings: {}", findingsResult.error().message);
         return 1;
     }
     const auto& findings = findingsResult.value();
 
-    if (opts.inspectFormat == "json") {
+    if (opts.inspectFormat == "csv") {
+        printCsv(findings);
+    } else if (opts.inspectFormat == "json") {
         nlohmann::json out;
         out["run_id"] = run.runId;
         out["status"] = std::string(toString(run.status));
@@ -564,6 +671,12 @@ int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitiv
             j["status_updated_at"] = f.statusUpdatedAt;
             j["status_updated_by"] = f.statusUpdatedBy;
             if (!f.closureReason.empty()) j["closure_reason"] = f.closureReason;
+            if (f.change) j["change"] = std::string(changeName(*f.change));
+            if (!f.acceptedUntil.empty()) {
+                j["accepted_until"] = f.acceptedUntil;
+                j["accepted_by"] = f.acceptedBy;
+                j["acceptance_reason"] = f.acceptanceReason;
+            }
             j["integrity_hash"] = f.integrityHash;
             arr.emplace_back(std::move(j));
         }
@@ -577,17 +690,20 @@ int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitiv
             std::cout << std::format("Not judged (malformed source rows): {} possible orphan, {} possible missing\n",
                 run.indeterminateOrphanCount.value_or(0), run.indeterminateMissingCount.value_or(0));
         }
-        std::cout << std::format("{:<12} {:<20} {:<15} {:<18} {:<10} {:<20} {:<12} {}\n",
-            "Finding ID", "Run ID", "User ID", "Violation Type", "Severity", "Detected At", "Status", "Integrity Hash");
-        std::cout << std::format("{:-<12} {:-<20} {:-<15} {:-<18} {:-<10} {:-<20} {:-<12} {:-<64}\n", "", "", "", "", "", "", "", "");
+        std::cout << std::format("{:<12} {:<20} {:<15} {:<18} {:<10} {:<20} {:<12} {:<9} {}\n",
+            "Finding ID", "Run ID", "User ID", "Violation Type", "Severity", "Detected At", "Status", "Change", "Integrity Hash");
+        std::cout << std::format("{:-<12} {:-<20} {:-<15} {:-<18} {:-<10} {:-<20} {:-<12} {:-<9} {:-<64}\n", "", "", "", "", "", "", "", "", "");
 
         for (const auto& f : findings) {
-            std::cout << std::format("{:<12} {:<20} {:<15} {:<18} {:<10} {:<20} {:<12} {}\n",
+            std::cout << std::format("{:<12} {:<20} {:<15} {:<18} {:<10} {:<20} {:<12} {:<9} {}\n",
                 f.findingId, f.runId, f.userId,
                 toString(f.type), toString(f.severity),
-                f.detectedAt, toString(f.status), f.integrityHash);
+                f.detectedAt, toString(f.status), f.change ? changeName(*f.change) : "", f.integrityHash);
             if (!f.detail.empty()) { // JSON-quoted so feed text cannot forge output lines.
                 std::cout << "  Detail: " << nlohmann::json(f.detail).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
+            }
+            if (!f.acceptedUntil.empty()) {
+                std::cout << std::format("  Accepted by {} through {}: {}\n", f.acceptedBy, f.acceptedUntil, f.acceptanceReason);
             }
             if (f.status == FindingStatus::Closed) {
                 std::cout << std::format("  Closed by {} at {}: {}\n",
@@ -601,7 +717,10 @@ int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitiv
     return 0;
 }
 
-int runClose(const CLIOptions& opts) {
+namespace {
+// Opens the ledger as the single writer, applies one change and reports it.
+template <typename Change>
+int changeLedger(const CLIOptions& opts, const std::string& done, const Change& change) {
     auto cfgResult = loadConfig(opts.configPath);
     if (cfgResult.hasError()) {
         std::cerr << "Config error: " << cfgResult.error().message << "\n";
@@ -627,11 +746,65 @@ int runClose(const CLIOptions& opts) {
         std::cerr << "Could not open database: " << r.error().message << "\n";
         return 1;
     }
-    if (auto r = store.closeFinding(opts.findingId, opts.closeActor, opts.closeReason); r.hasError()) {
-        std::cerr << "Could not close finding: " << r.error().message << "\n";
+    if (Result<void> r = change(store); r.hasError()) {
+        std::cerr << "No change made: " << r.error().message << "\n";
         return 1;
     }
-    std::cout << "Closed finding " << opts.findingId << "\n";
+    std::cout << done << "\n";
+    return 0;
+}
+}
+
+int runClose(const CLIOptions& opts) {
+    return changeLedger(opts, "Closed finding " + std::to_string(opts.findingId), [&](ComplianceStore& store) {
+        return store.closeFinding(opts.findingId, opts.closeActor, opts.closeReason);
+    });
+}
+
+int runAccept(const CLIOptions& opts) {
+    if (opts.withdraw == opts.acceptUntil.has_value()) {
+        std::cerr << "Give either --until <date> or --withdraw\n";
+        return 1;
+    }
+    const std::string done = opts.withdraw
+        ? "Withdrew the exception for finding " + std::to_string(opts.findingId)
+        : "Accepted finding " + std::to_string(opts.findingId) + " through " + *opts.acceptUntil + " (UTC)";
+    return changeLedger(opts, done, [&](ComplianceStore& store) {
+        return store.acceptFinding(opts.findingId, opts.closeActor, opts.closeReason, opts.acceptUntil);
+    });
+}
+
+int runRuns(const CLIOptions& opts) {
+    auto cfgResult = loadConfig(opts.configPath);
+    if (cfgResult.hasError()) {
+        std::cerr << "Config error: " << cfgResult.error().message << "\n";
+        return 1;
+    }
+    ComplianceStore store(cfgResult.value().database.path);
+    if (auto r = store.openReadOnly(); r.hasError()) {
+        std::cerr << "Failed to open database read-only: " << r.error().message << "\n";
+        return 1;
+    }
+    auto runs = store.listRuns(opts.runsLimit);
+    if (runs.hasError()) {
+        std::cerr << "Failed to list runs: " << runs.error().message << "\n";
+        return 1;
+    }
+    if (opts.inspectFormat == "json") {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto& run : runs.value()) {
+            out.push_back({{"run_id", run.runId}, {"started_at", run.startedAt}, {"completed_at", run.completedAt},
+                           {"status", std::string(toString(run.status))}, {"source_system", run.sourceSystem},
+                           {"finding_count", run.totalViolations}});
+        }
+        std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
+        return 0;
+    }
+    std::cout << std::format("{:<20} {:<10} {:<15} {:<9} {}\n", "Started (UTC)", "Status", "Source", "Findings", "Run ID");
+    for (const auto& run : runs.value()) {
+        std::cout << std::format("{:<20} {:<10} {:<15} {:<9} {}\n", run.startedAt, toString(run.status),
+                                 run.sourceSystem, run.totalViolations, run.runId);
+    }
     return 0;
 }
 

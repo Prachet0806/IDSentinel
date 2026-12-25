@@ -5,6 +5,16 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <cstdint>
+
+// How a finding relates to the previous successful run.
+enum class FindingChange : std::uint8_t {
+    Any,
+    New,      // not reported by the previous run
+    Ongoing,  // also reported by the previous run
+    Resolved, // reported by the previous run, judged this time, and gone
+    Unjudged  // reported by the previous run, but its source row was unusable this time
+};
 
 // Read-side view joining immutable evidence with mutable workflow status.
 struct FindingView {
@@ -20,6 +30,10 @@ struct FindingView {
     std::string statusUpdatedBy;
     std::string closureReason;
     std::string detail;
+    std::optional<FindingChange> change; // empty: database predates run comparison
+    std::string acceptedUntil;           // empty: no exception in force
+    std::string acceptedBy;
+    std::string acceptanceReason;
 };
 
 struct RunInfo : RunRecord {

@@ -25,6 +25,8 @@ public:
     Result<void> completeRun(const std::string& runId, RunStatus status) override;
     Result<void> sealRun(const std::string& runId, int expectedCount, const std::string& signature) override;
 
+    Result<void> recordUnjudged(const std::string& runId, const std::vector<std::string>& userIds) override;
+
     // Bulk operations for performance
     Result<void> prepareBulkInsert() override;
     Result<void> bulkInsertViolation(const ViolationRecord& record, const std::string& runId, const std::string& integrityHash) override;
@@ -39,6 +41,18 @@ public:
     Result<std::optional<RunManifest>> getRunManifest(const std::string& runId) override;
     Result<std::optional<size_t>> latestSuccessfulHrCount();
     Result<std::optional<size_t>> latestSuccessfulTargetCount();
+    Result<std::vector<RunInfo>> listRuns(int limit);
+    // The successful run before this one; empty for a first or unsuccessful run.
+    Result<std::optional<std::string>> previousSuccessfulRun(const std::string& runId);
+    // Findings filtered by change. Resolved and Unjudged come from the previous run.
+    Result<std::vector<FindingView>> queryChanges(const std::string& runId, FindingChange change, int limit, int offset);
+    Result<int> countChanges(const std::string& runId, FindingChange change);
+    // Findings at or above a severity that no exception in force covers.
+    Result<int> countUnaccepted(const std::string& runId, Severity minimum);
+    // Accepts the finding wherever it recurs unchanged, through the given UTC date (YYYY-MM-DD).
+    // An empty date withdraws an earlier exception.
+    Result<void> acceptFinding(int findingId, const std::string& actor, const std::string& reason,
+                               const std::optional<std::string>& until);
     Result<void> closeFinding(int findingId, const std::string& actor, const std::string& reason);
 
 private:
@@ -55,6 +69,7 @@ private:
     Result<void> bindInt(sqlite3_stmt* stmt, int index, int value);
     Result<void> insertFinding(sqlite3_stmt* stmt, const ViolationRecord& record, const std::string& runId, const std::string& integrityHash);
     Result<std::optional<size_t>> latestSuccessfulCount(const std::string& column, int sinceVersion);
+    Result<int> countRows(const std::string& sql, const std::string& first, const std::optional<std::string>& second);
     Result<void> openDatabase(bool readOnly);
     void closeDatabase();
 };

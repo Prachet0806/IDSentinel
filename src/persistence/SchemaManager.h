@@ -15,7 +15,7 @@
 //    leaving existing data untouched.
 class SchemaManager {
 public:
-    static constexpr int kCurrentVersion = 4;
+    static constexpr int kCurrentVersion = 5;
 
     // Bring an open write connection to kCurrentVersion inside a
     // transaction. Read-only connections must NOT call this.

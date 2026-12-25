@@ -244,7 +244,11 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
             }
             return Result<ReconciliationResult>::err(r.error());
         }
-        if (auto r = store_->prepareBulkInsert(); r.hasError()) {
+        std::vector<std::string> unjudged(exclusions.quarantinedHrIds.begin(), exclusions.quarantinedHrIds.end());
+        unjudged.insert(unjudged.end(), exclusions.quarantinedTargetIds.begin(), exclusions.quarantinedTargetIds.end());
+        auto prepared = store_->recordUnjudged(result.runId, unjudged);
+        if (!prepared.hasError()) prepared = store_->prepareBulkInsert();
+        if (const auto& r = prepared; r.hasError()) {
             if (auto rr = store_->rollbackTransaction(); rr.hasError()) {
                 SPDLOG_ERROR("Secondary rollback failure for run {}: {}", result.runId, rr.error().message);
             }

@@ -207,6 +207,39 @@ constexpr const char* kV4Schema = R"SQL(
         FROM finding_evidence GROUP BY user_id, violation_type;
 )SQL";
 
+// v5: compare runs, and accept known exceptions until a date.
+constexpr const char* kV5Schema = R"SQL(
+    -- IDs whose source row was quarantined. Without them, a finding that is
+    -- merely not judged this time would look resolved.
+    CREATE TABLE unjudged_accounts (
+        run_id TEXT NOT NULL REFERENCES recon_runs(run_id),
+        user_id TEXT NOT NULL,
+        PRIMARY KEY (run_id, user_id)
+    ) WITHOUT ROWID;
+
+    -- Append-only: the newest row for the same account, type and detail wins.
+    -- A NULL expires_on withdraws the exception.
+    CREATE TABLE accepted_exceptions (
+        exception_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        finding_id INTEGER NOT NULL REFERENCES finding_evidence(finding_id),
+        user_id TEXT NOT NULL,
+        violation_type TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        accepted_by TEXT NOT NULL CHECK(length(trim(accepted_by)) > 0),
+        reason TEXT NOT NULL CHECK(length(trim(reason)) > 0),
+        accepted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_on TEXT
+    );
+    CREATE INDEX idx_exceptions_account ON accepted_exceptions(user_id, violation_type, detail);
+    CREATE TRIGGER trg_exceptions_no_update
+    BEFORE UPDATE ON accepted_exceptions BEGIN SELECT RAISE(ABORT, 'accepted_exceptions is append-only'); END;
+    CREATE TRIGGER trg_exceptions_no_delete
+    BEFORE DELETE ON accepted_exceptions BEGIN SELECT RAISE(ABORT, 'accepted_exceptions is append-only'); END;
+
+    DROP INDEX IF EXISTS idx_evidence_user;
+    CREATE INDEX idx_evidence_account ON finding_evidence(user_id, violation_type, run_id);
+)SQL";
+
 } // namespace
 
 Result<void> SchemaManager::exec(sqlite3* db, const std::string& sql, const std::string& context) { // NOLINT(bugprone-easily-swappable-parameters): SQL and context roles are labeled at every call
@@ -324,17 +357,19 @@ Result<void> SchemaManager::migrate(sqlite3* db) { // NOLINT(readability-functio
         }
     }
 
-    // Baseline v1: create everything idempotently, then stamp the version.
-    if (auto r = exec(db, kV1Schema, "apply v1 schema"); r.hasError()) return rollback(r.error());
-    if (auto r = exec(db, kV2Schema, "apply v2 schema"); r.hasError()) return rollback(r.error());
-    {
-        auto v = currentVersion(db);
-        if (v.hasError()) return rollback(v.error());
-        if (v.value() < 3) {
-            if (auto r = exec(db, kV3Schema, "apply v3 schema"); r.hasError()) return rollback(r.error());
+    // v1 and v2 are idempotent because early databases were not always stamped.
+    // They must not run on v4+, where violation_history is a view.
+    auto version = currentVersion(db);
+    if (version.hasError()) return rollback(version.error());
+    if (version.value() < 3) {
+        for (const char* schema : {kV1Schema, kV2Schema, kV3Schema}) {
+            if (auto r = exec(db, schema, "apply v1-v3 schema"); r.hasError()) return rollback(r.error());
         }
     }
-    if (auto r = exec(db, kV4Schema, "apply v4 schema"); r.hasError()) return rollback(r.error());
+    if (version.value() < 4) {
+        if (auto r = exec(db, kV4Schema, "apply v4 schema"); r.hasError()) return rollback(r.error());
+    }
+    if (auto r = exec(db, kV5Schema, "apply v5 schema"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db, kVersionTable, "create schema_version"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db,
             "INSERT OR REPLACE INTO schema_version(version) VALUES (" +

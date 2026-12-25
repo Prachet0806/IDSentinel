@@ -33,6 +33,10 @@ int main(int argc, char* argv[]) {
             return runVerify(opts);
         case CLIOptions::Command::Close:
             return runClose(opts);
+        case CLIOptions::Command::Accept:
+            return runAccept(opts);
+        case CLIOptions::Command::Runs:
+            return runRuns(opts);
     }
 
     return 1;

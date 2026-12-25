@@ -375,3 +375,78 @@ TEST_CASE("CLI rejects a local source older than the exact freshness limit", "[c
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
 }
+
+TEST_CASE("CLI fail-on, accept, runs and csv export work together", "[cli][accept]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_accept_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto hrPath = directory / "hr.csv";
+    const auto targetPath = directory / "target.csv";
+    const auto configPath = directory / "config.toml";
+    { std::ofstream hr(hrPath); hr << "101,Alice,IT\n"; }
+    { std::ofstream target(targetPath); target << "101,Alice,IT\n999,\"=cmd()\"\"x\",IT\n"; }
+    {
+        std::ofstream config(configPath);
+        config << "[network]\nhr_feed_url = \"https://127.0.0.1:1/feed.csv\"\n"
+               << "timeout_seconds = 1\nmax_retries = 0\n"
+               << "[security]\nhmac_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n"
+               << "[database]\npath = \"ledger.db\"\n"
+               << "[source]\nhr_fallback_path = \"" << hrPath.generic_string() << "\"\n"
+               << "target_path = \"" << targetPath.generic_string() << "\"\n";
+    }
+    const auto capture = [](const auto& command, int expected) {
+        std::ostringstream out;
+        auto* original = std::cout.rdbuf(out.rdbuf());
+        const int code = command();
+        std::cout.rdbuf(original);
+        INFO(out.str());
+        REQUIRE(code == expected);
+        return out.str();
+    };
+    CurlGlobal curl;
+    CLIOptions options;
+    options.configPath = configPath;
+    options.allowLocalFallback = true;
+    capture([&] { return runReconcile(options); }, 0); // findings alone do not change the exit code
+    options.failOn = "critical";
+    const auto second = capture([&] { return runReconcile(options); }, 2);
+    REQUIRE(second.find("ONGOING: 1") != std::string::npos);
+
+    CLIOptions accept;
+    accept.configPath = configPath;
+    accept.findingId = 1;
+    accept.closeActor = "reviewer";
+    accept.closeReason = "service account";
+    REQUIRE(runAccept(accept) == 1); // neither a date nor a withdrawal
+    accept.acceptUntil = "2999-01-01";
+    capture([&] { return runAccept(accept); }, 0);
+    const auto third = capture([&] { return runReconcile(options); }, 0);
+    REQUIRE(third.find("Accepted exceptions: 1") != std::string::npos);
+
+    CLIOptions list;
+    list.configPath = configPath;
+    list.runsLimit = 1;
+    list.inspectFormat = "json";
+    const auto runs = capture([&] { return runRuns(list); }, 0);
+    const auto start = runs.find("RUN_");
+    REQUIRE(start != std::string::npos);
+    list.runId = runs.substr(start, runs.find('"', start) - start);
+    list.inspectFormat = "csv";
+    list.inspectLimit = -1;
+    const auto csv = capture([&] { return runInspect(list); }, 0);
+    REQUIRE(csv.find("\"'=cmd()\"\"x\"") != std::string::npos); // quoted, and not run as a formula
+    REQUIRE(csv.find("\"2999-01-01\",\"reviewer\",\"service account\"") != std::string::npos);
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("CLI parses fail-on, accept, runs and csv options", "[cli]") {
+    REQUIRE(runParse({"idsentinel", "reconcile", "--fail-on", "HIGH"}).value().failOn == "HIGH");
+    REQUIRE(runParse({"idsentinel", "reconcile", "--fail-on", "urgent"}).hasError());
+    REQUIRE(runParse({"idsentinel", "reconcile", "--fail-on", "high", "--dry-run"}).hasError());
+    REQUIRE(runParse({"idsentinel", "inspect", "--run-id", "R", "--format", "csv"}).value().inspectLimit == -1);
+    REQUIRE(runParse({"idsentinel", "inspect", "--run-id", "R", "--format", "csv", "--limit", "5"}).value().inspectLimit == 5);
+    REQUIRE(runParse({"idsentinel", "inspect", "--run-id", "R", "--change", "resolved"}).value().inspectChange == "resolved");
+    REQUIRE(runParse({"idsentinel", "runs", "--limit", "5"}).value().command == CLIOptions::Command::Runs);
+    REQUIRE(runParse({"idsentinel", "accept", "--finding-id", "1", "--by", "x", "--reason", "y", "--withdraw"}).value().withdraw);
+}

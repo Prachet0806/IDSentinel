@@ -335,3 +335,98 @@ TEST_CASE("ComplianceStore - WAL mode enabled", "[compliance_store]") {
     REQUIRE(store.init().hasValue());
     // WAL mode on :memory: may not work, but shouldn't crash
 }
+
+TEST_CASE("ComplianceStore compares a run with the previous successful one", "[compliance_store][changes]") {
+    ComplianceStore store(":memory:");
+    REQUIRE(store.init().hasValue());
+    const auto run = [&](const std::string& id, RunStatus status, const std::vector<std::string>& users,
+                         const std::vector<std::string>& unjudged = {}) {
+        REQUIRE(store.startRun(RunRecord{id, "HR_API", "TARGET_SYSTEM", size_t{9}, size_t{9}}).hasValue());
+        for (const auto& user : users) {
+            REQUIRE(store.logViolation(ViolationRecord{user, ViolationType::OrphanAccount, Severity::High, "", "N"}, id, "h").hasValue());
+        }
+        REQUIRE(store.recordUnjudged(id, unjudged).hasValue());
+        REQUIRE(store.completeRun(id, status).hasValue());
+    };
+    run("FIRST", RunStatus::Success, {"A", "B", "C"});
+    run("BROKEN", RunStatus::Failed, {"D"}); // must not become the baseline
+    run("SECOND", RunStatus::Success, {"A", "D"}, {"C"});
+
+    REQUIRE_FALSE(store.previousSuccessfulRun("FIRST").value().has_value());
+    REQUIRE(store.countChanges("FIRST", FindingChange::New).value() == 3);
+    REQUIRE(store.countChanges("FIRST", FindingChange::Resolved).value() == 0);
+    REQUIRE(store.previousSuccessfulRun("SECOND").value() == "FIRST");
+
+    const auto only = [&](FindingChange change) {
+        auto rows = store.queryChanges("SECOND", change, 10, 0);
+        REQUIRE(rows.hasValue());
+        REQUIRE(rows.value().size() == 1);
+        REQUIRE(store.countChanges("SECOND", change).value() == 1);
+        REQUIRE(rows.value()[0].change == change);
+        return rows.value()[0].userId;
+    };
+    REQUIRE(only(FindingChange::Ongoing) == "A");
+    REQUIRE(only(FindingChange::New) == "D");
+    REQUIRE(only(FindingChange::Resolved) == "B");
+    REQUIRE(only(FindingChange::Unjudged) == "C"); // its row was unusable, so not resolved
+    REQUIRE(store.queryFindings("SECOND", 10, 0).value()[0].change == FindingChange::Ongoing);
+    REQUIRE(store.listRuns(2).value().size() == 2);
+    REQUIRE(store.listRuns(2).value()[0].runId == "SECOND");
+}
+
+TEST_CASE("ComplianceStore exceptions follow the unchanged finding until withdrawn", "[compliance_store][accept]") {
+    ComplianceStore store(":memory:");
+    REQUIRE(store.init().hasValue());
+    const auto run = [&](const std::string& id, const std::string& detail) {
+        REQUIRE(store.startRun(RunRecord{id, "HR_API", "TARGET_SYSTEM", size_t{9}, size_t{9}}).hasValue());
+        REQUIRE(store.logViolation(ViolationRecord{"A", ViolationType::OrphanAccount, Severity::High, "", detail}, id, "h").hasValue());
+        REQUIRE(store.completeRun(id, RunStatus::Success).hasValue());
+        return store.queryFindings(id, 1, 0).value()[0].findingId;
+    };
+    const int finding = run("ONE", "Service account");
+    REQUIRE(store.countUnaccepted("ONE", Severity::Critical).value() == 0); // below the threshold
+    REQUIRE(store.countUnaccepted("ONE", Severity::High).value() == 1);
+
+    for (const char* bad : {"2020-01-01", "2999-02-30", "tomorrow", "now", ""}) {
+        INFO(bad);
+        REQUIRE(store.acceptFinding(finding, "reviewer", "known", bad).error().code == "VALIDATION");
+    }
+    REQUIRE(store.acceptFinding(finding, " ", "known", "2999-01-01").error().code == "VALIDATION");
+    REQUIRE(store.acceptFinding(9999, "reviewer", "known", "2999-01-01").error().code == "FINDING_NOT_FOUND");
+    REQUIRE(store.acceptFinding(finding, "reviewer", "known", "2999-01-01").hasValue());
+
+    run("SAME", "Service account");
+    REQUIRE(store.countUnaccepted("SAME", Severity::Low).value() == 0);
+    REQUIRE(store.queryFindings("SAME", 1, 0).value()[0].acceptedBy == "reviewer");
+    run("RENAMED", "Someone else");
+    REQUIRE(store.countUnaccepted("RENAMED", Severity::Low).value() == 1);
+
+    REQUIRE(store.acceptFinding(finding, "reviewer", "no longer needed", std::nullopt).hasValue());
+    REQUIRE(store.countUnaccepted("SAME", Severity::Low).value() == 1);
+}
+
+TEST_CASE("ComplianceStore ignores expired exceptions and keeps them append-only", "[compliance_store][accept]") {
+    auto dbPath = tempDb("exception_expiry");
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.init().hasValue());
+        REQUIRE(store.startRun(RunRecord{"R", "HR_API", "TARGET_SYSTEM", size_t{1}, size_t{1}}).hasValue());
+        REQUIRE(store.logViolation(ViolationRecord{"A", ViolationType::OrphanAccount, Severity::High, "", "N"}, "R", "h").hasValue());
+        REQUIRE(store.completeRun("R", RunStatus::Success).hasValue());
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "INSERT INTO accepted_exceptions(finding_id,user_id,violation_type,detail,accepted_by,reason,expires_on)"
+                             " VALUES(1,'A','ORPHAN_ACCOUNT','N','r','x',date('now','-1 day'));", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "UPDATE accepted_exceptions SET expires_on='2999-01-01';", nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
+    REQUIRE(sqlite3_exec(db, "DELETE FROM accepted_exceptions;", nullptr, nullptr, nullptr) == SQLITE_CONSTRAINT);
+    sqlite3_close(db);
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.openReadOnly().hasValue());
+        REQUIRE(store.countUnaccepted("R", Severity::Low).value() == 1);
+        REQUIRE(store.queryFindings("R", 1, 0).value()[0].acceptedUntil.empty());
+    }
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+}

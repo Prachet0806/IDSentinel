@@ -58,6 +58,8 @@ This document defines the formal correctness invariants that IDSentinel must uph
 - **Stale detection**: On startup, ANY `RUNNING` run (crashed predecessor) → `ABANDONED`
 - **Completion proof**: `completeRun()` on a nonexistent run returns `RUN_NOT_FOUND`
 - **Signed evidence**: CLI-created successful runs have a versioned HMAC manifest covering run ID, source, identity and indeterminate counts, and ordered hashes. Legacy or unsigned runs are unverifiable.
+- **Run comparison**: Only successful runs are compared; an account whose source row was malformed is `UNJUDGED`, never `RESOLVED`
+- **Exceptions**: `accepted_exceptions` is append-only, needs an actor, reason and expiry date, and never changes evidence
 - **Single writer**: Exclusive `<db>.lock` refuses concurrent runs
 
 ### Transport (supporting I1)
