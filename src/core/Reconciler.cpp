@@ -38,6 +38,13 @@ std::string utcTimestamp() {
         throw std::runtime_error("Could not format UTC detection time");
     return buffer;
 }
+
+// Length prefixes keep signed data unambiguous.
+void appendField(std::string& data, std::string_view field) {
+    data += std::to_string(field.size());
+    data += ':';
+    data += field;
+}
 }
 
 Reconciler::Reconciler(IViolationStore* store, std::string_view hmacKey, const struct PolicyConfig* policy)
@@ -153,30 +160,6 @@ std::string Reconciler::computeHash(std::string_view uid, ViolationType type, Se
     return sha256(data);
 }
 
-std::string Reconciler::computeHashStatic(std::string_view uid, ViolationType type, Severity severity, std::string_view hmacKey) {
-    constexpr int kHmacKeyBytes = 32;
-    std::string data = std::string(uid) + "|" + std::string(toString(type)) + "|" + std::string(toString(severity));
-
-    if (!hmacKey.empty()) {
-        // Decode base64
-        std::string decoded;
-        decoded.resize(hmacKey.size());
-        int len = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(decoded.data()), // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast): OpenSSL C API requires unsigned char*
-                                  reinterpret_cast<const unsigned char*>(hmacKey.data()), checkedKeyLength(hmacKey.size())); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast): OpenSSL C API requires unsigned char*
-        if (!hmacKey.empty() && hmacKey.back() == '=') --len;
-        if (hmacKey.size() >= 2 && hmacKey[hmacKey.size() - 2] == '=') --len;
-        if (len == kHmacKeyBytes) {
-        return hmacSha256(reinterpret_cast<const std::uint8_t*>(decoded.data()), kHmacKeyBytes, data); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast): OpenSSL byte buffer to uint8_t key
-        }
-        throw std::runtime_error("Invalid HMAC key: expected 32 decoded bytes");
-    }
-    return sha256(data);
-}
-
-std::string Reconciler::verifyHash(std::string_view uid, ViolationType type, Severity severity, std::string_view hmacKey) {
-    return computeHashStatic(uid, type, severity, hmacKey);
-}
-
 std::string Reconciler::manifestSignature(std::string_view runId, const std::vector<std::string>& hashes) const {
     if (!hasHmacKey_) throw std::runtime_error("A valid HMAC key is required to seal or verify a run");
     // Length prefixes and a domain tag keep this encoding unambiguous and
@@ -188,23 +171,34 @@ std::string Reconciler::manifestSignature(std::string_view runId, const std::vec
     data += ':';
     data += std::to_string(hashes.size());
     data += ':';
-    for (const auto& hash : hashes) {
-        data += std::to_string(hash.size());
-        data += ':';
-        data += hash;
-    }
+    for (const auto& hash : hashes) appendField(data, hash);
     return hmacSha256(hmacKey_.data(), hmacKey_.size(), data);
 }
 
 std::string Reconciler::findingSignature(std::string_view runId, std::string_view uid,
-                                         ViolationType type, Severity severity, std::string_view detectedAt) const {
+                                         ViolationType type, Severity severity, std::string_view detectedAt,
+                                         std::optional<std::string_view> detail) const {
     if (!hasHmacKey_) throw std::runtime_error("A valid HMAC key is required to sign a finding");
-    std::string data = "IDSENTINEL-FINDING-V2:";
+    std::string data = detail ? "IDSENTINEL-FINDING-V3:" : "IDSENTINEL-FINDING-V2:";
     for (const std::string_view field : {runId, uid, toString(type), toString(severity), detectedAt}) {
-        data += std::to_string(field.size());
-        data += ':';
-        data += field;
+        appendField(data, field);
     }
+    if (detail) appendField(data, *detail);
+    return hmacSha256(hmacKey_.data(), hmacKey_.size(), data);
+}
+
+std::string Reconciler::manifestSignature(const RunRecord& run, const std::vector<std::string>& hashes) const {
+    if (!hasHmacKey_) throw std::runtime_error("A valid HMAC key is required to seal or verify a run");
+    std::string data = "IDSENTINEL-MANIFEST-V3:";
+    appendField(data, run.runId);
+    appendField(data, run.sourceSystem);
+    appendField(data, run.targetSystem);
+    for (const auto& count : {run.hrIdentityCount, run.targetIdentityCount,
+                              run.indeterminateOrphanCount, run.indeterminateMissingCount}) {
+        appendField(data, count ? std::to_string(*count) : "");
+    }
+    appendField(data, std::to_string(hashes.size()));
+    for (const auto& hash : hashes) appendField(data, hash);
     return hmacSha256(hmacKey_.data(), hmacKey_.size(), data);
 }
 
@@ -212,7 +206,8 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
     const std::unordered_map<std::string, Identity>& hrSource,
     const std::unordered_map<std::string, Identity>& targetSystem,
     RunMode mode,
-    const Exclusions& exclusions
+    const Exclusions& exclusions,
+    const std::string& sourceSystem
 ) {
     if (hrSource.empty()) {
         return Result<ReconciliationResult>::err(Error{ "VALIDATION", "HR source empty" });
@@ -228,7 +223,15 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
         SPDLOG_INFO("DRY-RUN mode: no database writes will be performed");
     }
 
-    auto runRecord = RunRecord{ result.runId, "HR_API", "TARGET_SYSTEM", hrSource.size() };
+    // Counted up front so the run record is complete before it is written.
+    for (const auto& id : exclusions.quarantinedHrIds) {
+        if (targetSystem.contains(id) && !hrSource.contains(id)) ++result.indeterminateOrphanCount;
+    }
+    for (const auto& id : exclusions.quarantinedTargetIds) {
+        if (hrSource.contains(id) && !targetSystem.contains(id)) ++result.indeterminateMissingCount;
+    }
+    const RunRecord runRecord{ result.runId, sourceSystem, "TARGET_SYSTEM", hrSource.size(), targetSystem.size(),
+                               result.indeterminateOrphanCount, result.indeterminateMissingCount };
     if (mode != RunMode::DryRun && store_) {
         if (auto r = store_->startRun(runRecord); r.hasError()) {
             return Result<ReconciliationResult>::err(r.error());
@@ -270,12 +273,12 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
                              const std::string& detail) -> bool {
         const std::string detectedAt = hasHmacKey_ ? utcTimestamp() : "";
         std::string hash = hasHmacKey_
-            ? findingSignature(result.runId, id, type, severity, detectedAt)
+            ? findingSignature(result.runId, id, type, severity, detectedAt, detail)
             : computeHash(id, type, severity);
         if (mode == RunMode::DryRun) {
             SPDLOG_INFO("[DRY-RUN] {}: {} (ID: {})", std::string(toString(type)), detail, id);
         } else if (store_) {
-            ViolationRecord vr{ id, type, severity, detectedAt };
+            ViolationRecord vr{ id, type, severity, detectedAt, detail };
             if (auto r = store_->bulkInsertViolation(vr, result.runId, hash); r.hasError()) {
                 SPDLOG_ERROR("Failed to log {} violation for {}: {}",
                              std::string(toString(type)), id, r.error().message);
@@ -291,7 +294,6 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
     for (const auto& id : sortedTarget) {
         if (hrSource.find(id) == hrSource.end()) {
             if (exclusions.quarantinedHrIds.contains(id)) {
-                ++result.indeterminateOrphanCount;
                 SPDLOG_WARN("Orphan status indeterminate for ID {}: HR row was quarantined", id);
                 continue;
             }
@@ -309,7 +311,6 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
         for (const auto& id : sortedHr) {
             if (targetSystem.find(id) == targetSystem.end()) {
                 if (exclusions.quarantinedTargetIds.contains(id)) {
-                    ++result.indeterminateMissingCount;
                     SPDLOG_WARN("Missing-account status indeterminate for ID {}: target row was quarantined", id);
                     continue;
                 }
@@ -364,7 +365,7 @@ Result<Reconciler::ReconciliationResult> Reconciler::runReconciliation( // NOLIN
 
     if (mode != RunMode::DryRun && store_) {
         if (hasHmacKey_) {
-            auto signature = manifestSignature(result.runId, findingHashes);
+            auto signature = manifestSignature(runRecord, findingHashes);
             if (auto r = store_->sealRun(result.runId, static_cast<int>(findingHashes.size()), signature); r.hasError()) {
                 if (auto rr = store_->rollbackTransaction(); rr.hasError()) {
                     SPDLOG_ERROR("Secondary rollback failure for run {}: {}", result.runId, rr.error().message);

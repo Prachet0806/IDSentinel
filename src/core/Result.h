@@ -2,18 +2,10 @@
 #include <variant>
 #include <string>
 #include <utility>
-#include <functional>
-#include <optional>
-#include <cerrno>
-#include <system_error>
 
 struct Error {
     std::string code;
     std::string message;
-
-    static Error fromErrno(const char* context) {
-        return Error{ "ERRNO", std::string(context) + ": " + std::error_code(errno, std::generic_category()).message() };
-    }
 };
 
 template<typename T, typename E = Error>
@@ -54,42 +46,9 @@ public:
         return std::get<E>(storage_);
     }
 
-    [[nodiscard]] T* operator->() { return hasValue() ? &std::get<T>(storage_) : nullptr; }
-    [[nodiscard]] const T* operator->() const { return hasValue() ? &std::get<T>(storage_) : nullptr; }
     [[nodiscard]] T& operator*() & { return value(); }
     [[nodiscard]] const T& operator*() const& { return value(); }
     [[nodiscard]] T&& operator*() && { return std::move(value()); }
-
-    template<typename F>
-    [[nodiscard]] auto andThen(F&& f) & -> Result<decltype(f(std::declval<T&>()).value()), E> {
-        using U = decltype(f(std::declval<T&>()).value());
-        if (!hasValue()) return Result<U, E>::err(error());
-        return f(value());
-    }
-
-    template<typename F>
-    [[nodiscard]] auto andThen(F&& f) && -> Result<decltype(f(std::declval<T>()).value()), E> {
-        using U = decltype(f(std::declval<T>()).value());
-        if (!hasValue()) return Result<U, E>::err(std::move(error()));
-        return f(std::move(value()));
-    }
-
-    template<typename F>
-    [[nodiscard]] auto orElse(F&& f) & -> Result<T, E> {
-        if (hasValue()) return *this;
-        return f(error());
-    }
-
-    template<typename F>
-    [[nodiscard]] auto orElse(F&& f) && -> Result<T, E> {
-        if (hasValue()) return std::move(*this);
-        return f(std::move(error()));
-    }
-
-    [[nodiscard]] std::optional<T> toOptional() & {
-        if (hasValue()) return std::optional<T>(value());
-        return std::nullopt;
-    }
 };
 
 template<typename E>
@@ -118,23 +77,5 @@ public:
     [[nodiscard]] const E& error() const& {
         if (!hasError()) throw std::bad_variant_access();
         return std::get<E>(storage_);
-    }
-
-    template<typename F>
-    [[nodiscard]] auto andThen(F&& f) & -> Result<decltype(f().value()), E> {
-        if (!hasValue()) return Result<decltype(f().value()), E>::err(error());
-        return f();
-    }
-
-    template<typename F>
-    [[nodiscard]] auto andThen(F&& f) && -> Result<decltype(f().value()), E> {
-        if (!hasValue()) return Result<decltype(f().value()), E>::err(std::move(error()));
-        return f();
-    }
-
-    template<typename F>
-    [[nodiscard]] auto orElse(F&& f) & -> Result<void, E> {
-        if (hasValue()) return *this;
-        return f(error());
     }
 };

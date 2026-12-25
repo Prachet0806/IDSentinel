@@ -34,6 +34,18 @@ TEST_CASE("CLI - reconcile flags", "[cli]") {
     REQUIRE(result.value().allowEmptyTarget == true);
 }
 
+TEST_CASE("CLI - config path is honored before and after the subcommand", "[cli]") {
+    const auto before = runParse({"idsentinel", "--config", "prod.toml", "verify", "--run-id", "RUN_1"});
+    REQUIRE(before.hasValue());
+    REQUIRE(before.value().configPath == std::filesystem::path("prod.toml"));
+    const auto after = runParse({"idsentinel", "verify", "--run-id", "RUN_1", "--config", "prod.toml"});
+    REQUIRE(after.hasValue());
+    REQUIRE(after.value().configPath == std::filesystem::path("prod.toml"));
+    REQUIRE(runParse({"idsentinel", "--config", "prod.toml"}).value().configPath == std::filesystem::path("prod.toml"));
+    // Secrets do not belong on the command line.
+    REQUIRE(runParse({"idsentinel", "verify", "--run-id", "RUN_1", "--hmac-key", "x"}).hasError());
+}
+
 TEST_CASE("CLI - inspect requires run-id", "[cli]") {
     auto missing = runParse({"idsentinel", "inspect"});
     REQUIRE(missing.hasError());
@@ -273,6 +285,57 @@ TEST_CASE("CLI rejects an HR feed below 80 percent of the previous successful ru
     writeFeed(50);
     REQUIRE(runReconcile(options) == 1);
     writeFeed(80);
+    REQUIRE(runReconcile(options) == 0);
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("CLI records the fallback source and rejects a truncated target", "[cli][size]") {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_target_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto writeRows = [&](const char* name, int count) {
+        std::ofstream out(directory / name);
+        for (int i = 0; i < count; ++i) out << "E" << i << ",Employee,IT\n";
+    };
+    {
+        std::ofstream config(directory / "config.toml");
+        config << "[network]\nhr_feed_url = \"https://127.0.0.1:1/feed.csv\"\n"
+               << "timeout_seconds = 1\nmax_retries = 0\n"
+               << "[database]\npath = \"ledger.db\"\n"
+               << "[source]\nhr_fallback_path = \"hr.csv\"\ntarget_path = \"target.csv\"\n"
+               << "[logging]\nlevel = \"error\"\n"
+               << "[security]\nhmac_key = \"dGhpcyBpcyBhIHRlc3Qga2V5IGZvciBzaWduaW5nIT0=\"\n";
+    }
+    CurlGlobal curl;
+    CLIOptions options;
+    options.configPath = directory / "config.toml";
+    options.allowLocalFallback = true;
+    writeRows("hr.csv", 100);
+    writeRows("target.csv", 100);
+    std::ostringstream captured;
+    auto* original = std::cout.rdbuf(captured.rdbuf());
+    const int first = runReconcile(options);
+    std::cout.rdbuf(original);
+    REQUIRE(first == 0);
+
+    // The run ID is printed even though logging is limited to errors.
+    const std::string text = captured.str();
+    const auto start = text.find("RUN_");
+    REQUIRE(start != std::string::npos);
+    const std::string runId = text.substr(start, text.find('\n', start) - start);
+    {
+        ComplianceStore reader(directory / "ledger.db");
+        REQUIRE(reader.openReadOnly().hasValue());
+        auto run = reader.getRun(runId);
+        REQUIRE(run.hasValue());
+        REQUIRE(run.value().sourceSystem == "LOCAL_FALLBACK");
+        REQUIRE(run.value().targetIdentityCount == 100);
+    }
+
+    writeRows("target.csv", 79);
+    REQUIRE(runReconcile(options) == 1);
+    writeRows("target.csv", 80);
     REQUIRE(runReconcile(options) == 0);
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);

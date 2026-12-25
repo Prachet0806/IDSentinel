@@ -127,6 +127,7 @@ TEST_CASE("SchemaManager upgrades v2 findings and status history without loss", 
         INSERT INTO finding_status(finding_id,status,updated_by) VALUES(1,'REVIEW','legacy-reviewer');
         INSERT INTO finding_status_history(finding_id,old_status,new_status,changed_by)
             VALUES(1,'OPEN','REVIEW','legacy-reviewer');
+        INSERT INTO run_manifests VALUES('OLD',2,1,'old-signature');
     )SQL";
     REQUIRE(sqlite3_exec(db, v2, nullptr, nullptr, nullptr) == SQLITE_OK);
     REQUIRE(sqlite3_close(db) == SQLITE_OK);
@@ -134,6 +135,8 @@ TEST_CASE("SchemaManager upgrades v2 findings and status history without loss", 
         ComplianceStore reader(dbPath);
         REQUIRE(reader.openReadOnly().hasValue());
         REQUIRE_FALSE(reader.latestSuccessfulHrCount().value().has_value());
+        REQUIRE_FALSE(reader.latestSuccessfulTargetCount().value().has_value());
+        REQUIRE(reader.getRun("OLD").hasValue());
         REQUIRE(reader.queryFindings("OLD", 10, 0).value()[0].status == FindingStatus::Review);
     }
     {
@@ -141,7 +144,12 @@ TEST_CASE("SchemaManager upgrades v2 findings and status history without loss", 
         REQUIRE(writer.openForWrite().hasValue());
         REQUIRE(writer.queryFindings("OLD", 10, 0).value()[0].status == FindingStatus::Review);
         REQUIRE(writer.closeFinding(1, "new-reviewer", "case closed").hasValue());
+        REQUIRE(writer.getRunManifest("OLD").value()->algorithmVersion == 2);
+        REQUIRE_FALSE(writer.getRun("OLD").value().targetIdentityCount.has_value());
     }
+    REQUIRE(rawCount(dbPath, "SELECT occurrence_count FROM violation_history WHERE user_id='E123';") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE name='violation_history' AND type='view';") == 1);
+    REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'trg_manifest_no_%';") == 2);
     REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM finding_evidence;") == 1);
     REQUIRE(rawCount(dbPath, "SELECT COUNT(*) FROM finding_status_history;") == 2);
     REQUIRE(rawCount(dbPath, "SELECT MAX(version) FROM schema_version;") == SchemaManager::kCurrentVersion);

@@ -436,11 +436,13 @@ Result<Config> loadConfig(const std::optional<std::filesystem::path>& explicitPa
             if (auto r = parseConfig(*parsedTable, cfg); r.hasError()) {
                 return Result<Config>::err(r.error());
             }
-            auto resolveSource = [&](std::filesystem::path& path) {
+            auto resolveFromConfigDir = [&](std::filesystem::path& path) {
                 if (!path.empty() && path.is_relative()) path = configPath.parent_path() / path;
             };
-            resolveSource(cfg.source.hrFallbackPath);
-            resolveSource(cfg.source.targetPath);
+            resolveFromConfigDir(cfg.source.hrFallbackPath);
+            resolveFromConfigDir(cfg.source.targetPath);
+            if (cfg.database.path != ":memory:") resolveFromConfigDir(cfg.database.path);
+            resolveFromConfigDir(cfg.logging.file);
         }
     }
 
@@ -459,10 +461,6 @@ Result<Config> loadConfig(const std::optional<std::filesystem::path>& explicitPa
     return Result<Config>::ok(std::move(cfg));
 }
 
-std::filesystem::path getDefaultConfigPath() {
-    return findConfigFile(std::nullopt);
-}
-
 std::filesystem::path getDefaultDatabasePath() {
     #ifdef _WIN32
     const char* base = std::getenv("LOCALAPPDATA");
@@ -474,8 +472,4 @@ std::filesystem::path getDefaultDatabasePath() {
     if (!home) home = ".";
     return std::filesystem::path(home) / ".local" / "share" / "idsentinel" / "compliance.db";
     #endif
-}
-
-std::filesystem::path getDefaultLogDirectory() {
-    return getDefaultDatabasePath().parent_path() / "logs";
 }

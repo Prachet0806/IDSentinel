@@ -100,7 +100,7 @@ spdlog::sink_ptr createFileSink(LogFormat format, LogLevel level,
             filePath.string(), 0, 0, false, static_cast<std::uint16_t>(maxFiles));
     } else {
         file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            filePath.string(), maxFileSizeMb * 1024 * 1024, maxFiles, true); // NOLINT(readability-magic-numbers): MiB to bytes
+            filePath.string(), maxFileSizeMb * 1024 * 1024, maxFiles, false); // NOLINT(readability-magic-numbers): MiB to bytes
     }
     file_sink->set_level(toSpdlogLevel(level));
     if (format == LogFormat::Json) {

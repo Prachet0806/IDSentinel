@@ -4,6 +4,7 @@
 #include <spdlog/spdlog.h>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -52,6 +53,24 @@ TEST_CASE("Logging - JSON output is valid JSON with escaped message", "[logging]
     REQUIRE(found);
 
     std::filesystem::remove(logPath, ec);
+}
+
+TEST_CASE("Logging - reopening the log appends instead of rotating", "[logging]") {
+    const auto directory = std::filesystem::temp_directory_path() / "idsentinel_test_reopen";
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+    const auto logPath = directory / "audit.log";
+    for (int run = 0; run < 4; ++run) {
+        initLogging(LogFormat::Text, LogLevel::Info, logPath, 10, 2, false);
+        SPDLOG_INFO("run {}", run);
+    }
+    initLogging(LogFormat::Text, LogLevel::Info, std::nullopt); // closes the file
+
+    REQUIRE_FALSE(std::filesystem::exists(directory / "audit.1.log"));
+    const std::string content = readWholeFile(logPath);
+    REQUIRE(content.find("run 0") != std::string::npos);
+    REQUIRE(content.find("run 3") != std::string::npos);
+    std::filesystem::remove_all(directory, ec);
 }
 
 TEST_CASE("Logging - file sink is opt-in", "[logging]") {

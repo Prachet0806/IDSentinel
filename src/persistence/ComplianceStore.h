@@ -38,6 +38,7 @@ public:
     Result<int> countFindings(const std::string& runId) override;
     Result<std::optional<RunManifest>> getRunManifest(const std::string& runId) override;
     Result<std::optional<size_t>> latestSuccessfulHrCount();
+    Result<std::optional<size_t>> latestSuccessfulTargetCount();
     Result<void> closeFinding(int findingId, const std::string& actor, const std::string& reason);
 
 private:
@@ -52,6 +53,8 @@ private:
     Result<void> execSimple(const std::string& sql, const std::string& context);
     Result<void> bindText(sqlite3_stmt* stmt, int index, const std::string& value);
     Result<void> bindInt(sqlite3_stmt* stmt, int index, int value);
+    Result<void> insertFinding(sqlite3_stmt* stmt, const ViolationRecord& record, const std::string& runId, const std::string& integrityHash);
+    Result<std::optional<size_t>> latestSuccessfulCount(const std::string& column, int sinceVersion);
     Result<void> openDatabase(bool readOnly);
     void closeDatabase();
 };

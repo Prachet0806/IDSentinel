@@ -18,7 +18,7 @@ flowchart LR
 **What's different**
 
 - **Evidence is immutable; workflow can change.** Triggers reject UPDATE and DELETE on `finding_evidence`; status changes occupy a separate table with transition history.
-- **Runs are sealed.** HMAC-SHA256 covers run ID, finding count, and ordered finding hashes. `idsentinel verify` checks zero-finding runs too. *Tradeoff: operators must manage the key.*
+- **Runs are sealed.** HMAC-SHA256 covers run ID, source, identity counts, finding count, and ordered finding hashes. `idsentinel verify` checks zero-finding runs too. *Tradeoff: operators must manage the key.*
 - **Bad input stops the run.** Schema, duplicate-ID, malformed-row threshold (5%), and size checks gate runs; network feeds are HTTPS-only and a single-writer lock prevents concurrent reconciliation.
 
 **Evidence:** 11 Catch2 test files with mocks, CI and nightly workflows, and clang-tidy and cppcheck checks.
@@ -31,7 +31,7 @@ flowchart LR
 * **Fail-Closed Validation** — Schema, emptiness, duplicate-ID, malformed-row (5%), and size-sanity checks gate every run
 * **TLS Verification** — Certificate validation always on; redirects restricted to HTTPS; configurable CA bundle
 * **Fetch Hardening** — Response size limit, retry with exponential backoff for transient failures, credential redaction in logs
-* **HMAC-SHA256 Integrity** — Durable runs require a 32-byte HMAC key and store a signed manifest that covers the run ID, finding count, and ordered finding hashes
+* **HMAC-SHA256 Integrity** — Durable runs require a 32-byte HMAC key and store a signed manifest that covers the run ID, source, identity counts, indeterminate counts, and ordered finding hashes
 * **Audit-Grade Persistence** — Immutable `finding_evidence` + mutable `finding_status` with full transition history; stale runs marked ABANDONED
 * **High Performance** — Streaming CSV ingestion, bulk insert for 100k+ identities, indexes on query paths
 * **Policy-Driven** — Configurable severity levels (CRITICAL/HIGH/MEDIUM/LOW) for orphan, missing, and drift findings
@@ -153,7 +153,7 @@ max_response_mb = 10  # reject oversized responses (fail-closed)
 max_retries = 3  # retries with exponential backoff for transient failures
 
 [database]
-path = ""  # empty = platform default (~/.local/share/idsentinel/compliance.db)
+path = ""  # empty = platform default (~/.local/share/idsentinel/compliance.db); relative = to this config file
 wal_mode = true
 busy_timeout_ms = 5000
 
@@ -165,19 +165,24 @@ drift_severity = "HIGH"
 [source]
 max_file_age_hours = 0  # 0 = freshness check disabled; >0 rejects stale local files
 id_case_sensitive = false  # IDs are trimmed; ASCII letters are case-insensitive by default
-min_hr_size_percent = 80  # abort below 80% of the latest successful measured HR run; 0 disables
+min_hr_size_percent = 80  # abort if the HR or target source falls below 80% of the latest successful run; 0 disables both
 hr_fallback_path = "data/hr_feed.csv"  # used only with --allow-local-fallback
 target_path = "data/system_dump.csv"  # relative to this config file
 
 [logging]
 level = "info"
 format = "json"
-file = ""  # empty = console only (file logging is opt-in)
+file = ""  # empty = console only (file logging is opt-in); relative = to this config file
 rotation = { max_size_mb = 10, max_files = 30, daily = false }  # size-limited rotation
 
 [security]
 hmac_key = ""  # must be set for durable reconciliation; prefer an environment variable
 ```
+
+The HTTPS feed must start with a header row naming `id`, `name` and `department`, in
+any order. Local files may omit the header, in which case those are the first three
+columns. A quote may only surround a whole field; a misplaced quote stops the run. Rows
+whose column count differs from the first row are quarantined as malformed.
 
 IDs are trimmed on both feeds. ASCII letters are compared without case by default;
 set `source.id_case_sensitive = true` (or `IDSENTINEL_SOURCE__ID_CASE_SENSITIVE=true`)
@@ -185,8 +190,8 @@ when your ID scheme distinguishes case. Canonical IDs are used in findings.
 Malformed rows are logged with their source, line number, reason, and usable ID.
 An account matching a quarantined row is reported as indeterminate rather than
 orphaned or missing. Rows without a usable ID stop reconciliation.
-The HR size gate compares accepted identity counts with the latest successful run
-that recorded a count. The first measured run establishes the baseline; failed
+The size gate compares accepted HR and target identity counts with the latest successful
+run that recorded each count. The first measured run establishes the baseline; failed
 runs and pre-upgrade runs without a count are ignored. Dry runs check an existing
 database read-only.
 
@@ -213,13 +218,15 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(idsentinel keygen)"
 | Column | Description |
 |--------|-------------|
 | run_id | Unique run identifier (e.g., `RUN_1704652000_abc123`) |
-| source_system | HR feed source |
+| source_system | HR feed source: `HR_API`, or `LOCAL_FALLBACK` when the local file was used |
 | target_system | Target system |
 | started_at | Start timestamp |
 | completed_at | End timestamp |
 | status | RUNNING / SUCCESS / FAILED / ABANDONED (stale RUNNING runs are abandoned on startup) |
 | total_violations | Auto-maintained by trigger |
 | hr_identity_count | Accepted HR identities, used as the next run's size baseline (schema v3) |
+| target_identity_count | Accepted target identities, used the same way (schema v4) |
+| indeterminate_orphans / indeterminate_missing | Accounts not judged because their source row was malformed (schema v4) |
 
 ### `finding_evidence` — Immutable evidence (UPDATE/DELETE rejected by triggers)
 | Column | Description |
@@ -230,19 +237,22 @@ export IDSENTINEL_SECURITY__HMAC_KEY="$(idsentinel keygen)"
 | violation_type | ORPHAN_ACCOUNT / MISSING_ACCOUNT / ATTRIBUTE_DRIFT |
 | severity | CRITICAL / HIGH / MEDIUM / LOW |
 | detected_at | Timestamp |
-| integrity_hash | HMAC-SHA256 over run ID, user ID, type, severity, and detection time for CLI-created durable runs |
+| detail | What was found: the account name, or both sides of a drift (schema v4). Contains personal data and cannot be deleted |
+| integrity_hash | HMAC-SHA256 over run ID, user ID, type, severity, detection time, and detail for CLI-created durable runs |
 
 ### `run_manifests` — Signed completion evidence (schema v2)
 | Column | Description |
 |--------|-------------|
 | run_id | FK → recon_runs |
-| algorithm_version | Manifest format version (2) |
+| algorithm_version | Manifest format version (3; runs sealed before schema v4 keep 2 and still verify) |
 | expected_count | Number of findings sealed at completion |
-| signature | HMAC over run ID, count, and ordered finding hashes |
+| signature | HMAC over run ID, source and target systems, identity and indeterminate counts, and ordered finding hashes |
 
 `verify` requires a successful run, a manifest, and the original HMAC key. Runs
 from older schemas without a manifest are reported as unverifiable. A writable
 open refuses the pre-split `compliance_findings` schema to preserve legacy data.
+The first `reconcile` or `close` with this version upgrades the database to schema v4,
+which older binaries refuse to open. Back up the database first.
 
 ### `finding_status` — Mutable workflow state (one row per finding)
 | Column | Description |
@@ -262,14 +272,14 @@ open refuses the pre-split `compliance_findings` schema to preserve legacy data.
 | changed_at / changed_by | When and by whom |
 | reason | Closure reason |
 
-### `violation_history` — Aggregated history (trigger-maintained)
+### `violation_history` — Aggregated history (view over `finding_evidence` since schema v4)
 | Column | Description |
 |--------|-------------|
 | user_id | Identity |
 | violation_type | Risk type |
 | first_detected | First occurrence |
 | last_detected | Most recent |
-| occurrence_count | Auto-incremented |
+| occurrence_count | Number of findings |
 
 Indexes: `idx_evidence_run`, `idx_evidence_user`, `idx_evidence_type`, `idx_status_history_finding`
 

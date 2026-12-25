@@ -61,7 +61,7 @@ void printConfig(const Config& cfg) {
     fmt::print("Network:\n");
     fmt::print("  hr_feed_url: {}\n", redactUrlForLogging(cfg.network.hrFeedUrl));
     fmt::print("  timeout_seconds: {}\n", cfg.network.timeoutSeconds);
-    fmt::print("  ca_bundle_path: {}\n", cfg.network.caBundlePath.empty() ? "(system default)" : redactUrlForLogging(cfg.network.caBundlePath));
+    fmt::print("  ca_bundle_path: {}\n", cfg.network.caBundlePath.empty() ? "(system default)" : cfg.network.caBundlePath);
     fmt::print("\nDatabase:\n");
     fmt::print("  path: {}\n", cfg.database.path.string());
     fmt::print("  wal_mode: {}\n", cfg.database.walMode ? "true" : "false");
@@ -75,7 +75,8 @@ void printConfig(const Config& cfg) {
     fmt::print("  id_case_sensitive: {}\n", cfg.source.idCaseSensitive ? "true" : "false");
     fmt::print("  min_hr_size_percent: {}\n", cfg.source.minHrSizePercent);
     fmt::print("\nLogging:\n");
-    fmt::print("  level: {}\n", static_cast<int>(cfg.logging.level));
+    const auto levelName = spdlog::level::to_string_view(toSpdlogLevel(cfg.logging.level));
+    fmt::print("  level: {}\n", std::string_view(levelName.data(), levelName.size()));
     fmt::print("  format: {}\n", cfg.logging.format == LogFormat::Json ? "json" : "text");
     fmt::print("  file: {}\n", cfg.logging.file.string());
     fmt::print("  max_file_size_mb: {}\n", cfg.logging.maxFileSizeMb);
@@ -139,7 +140,6 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
 
     auto* verify = app.add_subcommand("verify", "Verify hash chain integrity of a reconciliation run");
     verify->add_option("--run-id", opts.verifyRunId, "Run ID to verify")->required();
-    verify->add_option("--hmac-key", opts.verifyHmacKey, "HMAC key (base64) for verification");
     verify->add_option("--config", opts.configPath, "Path to config file");
 
     auto* close = app.add_subcommand("close", "Close a finding with an audited actor and reason");
@@ -149,7 +149,8 @@ Result<CLIOptions> parseCLI(int argc, char* argv[]) { // NOLINT(readability-func
     close->add_option("--reason", opts.closeReason, "Reason for closure")->required();
     close->add_option("--config", opts.configPath, "Path to config file");
 
-    app.set_config("--config", "", "Config file", false);
+    // Also accepted before the subcommand. Not set_config(): that is CLI11's own option file.
+    app.add_option("--config", opts.configPath, "Path to config file");
     app.require_subcommand(0, 1);
 
     try {
@@ -237,8 +238,9 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     // Parse HR
     std::unordered_map<std::string, Identity> hrIdentities;
     CSVParseResult hrParseResult;
+    std::string hrSource = "HR_API";
     if (!hrCsv.empty()) {
-        auto parseResult = CSVParser::parse(hrCsv, cfg.source.idCaseSensitive);
+        auto parseResult = CSVParser::parse(hrCsv, cfg.source.idCaseSensitive, true);
         if (parseResult.hasError()) {
             SPDLOG_ERROR("Failed to parse HR feed: {}", parseResult.error().message);
             return 1;
@@ -288,6 +290,7 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
             }
             hrParseResult = std::move(parseResult.value());
             hrIdentities = std::move(hrParseResult.identities);
+            hrSource = "LOCAL_FALLBACK";
         }
     }
 
@@ -329,13 +332,10 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     // Source validation (fail-closed)
     constexpr double kMaxMalformedRatio = 0.05; // NOLINT(readability-magic-numbers): 5% malformed-row tolerance
     SourceValidationConfig hrValidatorConfig = SourceValidationConfig{
-        .requiredColumns = {"id", "name", "department"},
         .maxMalformedRatio = kMaxMalformedRatio,
         .maxDuplicateRows = 0,
         .minExpectedSize = std::nullopt,
         .maxExpectedSize = std::nullopt,
-        .checkFreshness = false,
-        .maxAge = std::nullopt,
         .allowEmpty = false
     };
     SourceValidator hrValidator(hrValidatorConfig);
@@ -352,13 +352,10 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     }
 
     SourceValidationConfig targetValidatorConfig = SourceValidationConfig{
-        .requiredColumns = {"id", "name", "department"},
         .maxMalformedRatio = kMaxMalformedRatio,
         .maxDuplicateRows = 0,
         .minExpectedSize = std::nullopt,
         .maxExpectedSize = std::nullopt,
-        .checkFreshness = false,
-        .maxAge = std::nullopt,
         .allowEmpty = opts.allowEmptyTarget
     };
     SourceValidator targetValidator(targetValidatorConfig);
@@ -421,15 +418,13 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
         }
     }
 
-    auto checkPreviousHrSize = [&](ComplianceStore& history) -> bool {
-        if (cfg.source.minHrSizePercent == 0) return true;
-        auto previous = history.latestSuccessfulHrCount();
+    const auto checkPreviousSize = [&](const char* source, size_t current, const Result<std::optional<size_t>>& previous) -> bool {
         if (previous.hasError()) {
-            SPDLOG_CRITICAL("Could not read previous successful HR size: {}", previous.error().message);
+            SPDLOG_CRITICAL("Could not read previous successful {} size: {}", source, previous.error().message);
             return false;
         }
         if (!previous.value()) {
-            SPDLOG_WARN("No successful run with a recorded HR size; size comparison starts after this run");
+            SPDLOG_WARN("No successful run with a recorded {} size; size comparison starts after this run", source);
             return true;
         }
         const size_t baseline = *previous.value();
@@ -437,29 +432,35 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
         constexpr size_t kPercentBase = 100;
         const size_t minimum = (baseline / kPercentBase) * percent +
             ((baseline % kPercentBase) * percent + kPercentBase - 1) / kPercentBase;
-        if (hrIdentities.size() < minimum) {
-            SPDLOG_CRITICAL("HR feed has {} identities, below {}% of previous successful run ({} identities; minimum {}). Aborting.",
-                            hrIdentities.size(), cfg.source.minHrSizePercent, baseline, minimum);
+        if (current < minimum) {
+            SPDLOG_CRITICAL("{} source has {} identities, below {}% of previous successful run ({} identities; minimum {}). Aborting.",
+                            source, current, cfg.source.minHrSizePercent, baseline, minimum);
             return false;
         }
-        SPDLOG_INFO("HR size check passed: {} identities versus previous successful run's {}",
-                    hrIdentities.size(), baseline);
+        SPDLOG_INFO("{} size check passed: {} identities versus previous successful run's {}", source, current, baseline);
         return true;
     };
-    if (store && !checkPreviousHrSize(*store)) return 1;
+    const auto checkPreviousSizes = [&](ComplianceStore& history) -> bool {
+        if (cfg.source.minHrSizePercent == 0) return true;
+        if (!checkPreviousSize("HR", hrIdentities.size(), history.latestSuccessfulHrCount())) return false;
+        // An empty target only gets here through --allow-empty-target.
+        return systemIdentities.empty() ||
+            checkPreviousSize("Target", systemIdentities.size(), history.latestSuccessfulTargetCount());
+    };
+    if (store && !checkPreviousSizes(*store)) return 1;
     if (opts.dryRun && cfg.source.minHrSizePercent > 0 && std::filesystem::exists(cfg.database.path)) {
         ComplianceStore history(cfg.database.path);
         if (auto r = history.openReadOnly(); r.hasError()) {
-            SPDLOG_CRITICAL("Cannot read previous HR size: {}", r.error().message);
+            SPDLOG_CRITICAL("Cannot read previous source sizes: {}", r.error().message);
             return 1;
         }
-        if (!checkPreviousHrSize(history)) return 1;
+        if (!checkPreviousSizes(history)) return 1;
     }
 
     // Run reconciliation
     Reconciler reconciler(store.get(), cfg.security.hmacKey, &cfg.policy);
     auto mode = opts.dryRun ? Reconciler::RunMode::DryRun : Reconciler::RunMode::Normal;
-    auto result = reconciler.runReconciliation(hrIdentities, systemIdentities, mode, exclusions);
+    auto result = reconciler.runReconciliation(hrIdentities, systemIdentities, mode, exclusions, hrSource);
 
     if (result.hasError()) {
         SPDLOG_ERROR("Reconciliation failed: {}", result.error().message);
@@ -467,23 +468,22 @@ int runReconcile(const CLIOptions& opts) { // NOLINT(readability-function-cognit
     }
 
     const auto& res = result.value();
-    SPDLOG_INFO("\nReconciliation Summary:");
-    SPDLOG_INFO("  Run ID: {}", res.runId);
-    SPDLOG_INFO("  Orphan Accounts: {}", res.orphanCount);
-    SPDLOG_INFO("  Missing Accounts: {}", res.missingCount);
-    SPDLOG_INFO("  Attribute Drift: {}", res.driftCount);
-    SPDLOG_INFO("  Indeterminate Orphan Accounts: {}", res.indeterminateOrphanCount);
-    SPDLOG_INFO("  Indeterminate Missing Accounts: {}", res.indeterminateMissingCount);
-    SPDLOG_INFO("  Status: {}", res.success ? "SUCCESS" : "FAILED");
-
-    if (opts.dryRun) {
-        SPDLOG_INFO("\n[DRY-RUN] No changes written to database.");
-    }
+    // Printed, not logged: the run ID must be visible at every log level.
+    std::cout << "\nReconciliation Summary:\n"
+              << "  Run ID: " << res.runId << "\n"
+              << "  HR Source: " << hrSource << "\n"
+              << "  Orphan Accounts: " << res.orphanCount << "\n"
+              << "  Missing Accounts: " << res.missingCount << "\n"
+              << "  Attribute Drift: " << res.driftCount << "\n"
+              << "  Indeterminate Orphan Accounts: " << res.indeterminateOrphanCount << "\n"
+              << "  Indeterminate Missing Accounts: " << res.indeterminateMissingCount << "\n"
+              << "  Status: " << (res.success ? "SUCCESS" : "FAILED") << "\n";
+    if (opts.dryRun) std::cout << "\n[DRY-RUN] No changes written to database.\n";
 
     return res.success ? 0 : 1;
 }
 
-int runInspect(const CLIOptions& opts) {
+int runInspect(const CLIOptions& opts) { // NOLINT(readability-function-cognitive-complexity): sequential load then two flat output formats
     auto cfgResult = loadConfig(opts.configPath);
     if (cfgResult.hasError()) {
         SPDLOG_ERROR("Failed to load config: {}", cfgResult.error().message);
@@ -538,6 +538,14 @@ int runInspect(const CLIOptions& opts) {
         nlohmann::json out;
         out["run_id"] = run.runId;
         out["status"] = std::string(toString(run.status));
+        out["source_system"] = run.sourceSystem;
+        const auto count = [](const std::optional<size_t>& value) {
+            return value ? nlohmann::json(*value) : nlohmann::json(nullptr); // null: not recorded by older versions
+        };
+        out["hr_identity_count"] = count(run.hrIdentityCount);
+        out["target_identity_count"] = count(run.targetIdentityCount);
+        out["indeterminate_orphans"] = count(run.indeterminateOrphanCount);
+        out["indeterminate_missing"] = count(run.indeterminateMissingCount);
         out["total_violations"] = run.totalViolations;
         out["finding_count"] = total;
         out["limit"] = opts.inspectLimit;
@@ -550,6 +558,7 @@ int runInspect(const CLIOptions& opts) {
             j["user_id"] = f.userId;
             j["violation_type"] = std::string(toString(f.type));
             j["severity"] = std::string(toString(f.severity));
+            j["detail"] = f.detail;
             j["detected_at"] = f.detectedAt;
             j["status"] = std::string(toString(f.status));
             j["status_updated_at"] = f.statusUpdatedAt;
@@ -561,9 +570,13 @@ int runInspect(const CLIOptions& opts) {
         out["findings"] = arr;
         std::cout << out.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
     } else {
-        std::cout << std::format("Run: {}  Status: {}  Findings: {} (showing {} starting at offset {})\n",
-            run.runId, toString(run.status), total,
+        std::cout << std::format("Run: {}  Source: {}  Status: {}  Findings: {} (showing {} starting at offset {})\n",
+            run.runId, run.sourceSystem, toString(run.status), total,
             static_cast<int>(findings.size()), opts.inspectOffset);
+        if (run.indeterminateOrphanCount.value_or(0) + run.indeterminateMissingCount.value_or(0) > 0) {
+            std::cout << std::format("Not judged (malformed source rows): {} possible orphan, {} possible missing\n",
+                run.indeterminateOrphanCount.value_or(0), run.indeterminateMissingCount.value_or(0));
+        }
         std::cout << std::format("{:<12} {:<20} {:<15} {:<18} {:<10} {:<20} {:<12} {}\n",
             "Finding ID", "Run ID", "User ID", "Violation Type", "Severity", "Detected At", "Status", "Integrity Hash");
         std::cout << std::format("{:-<12} {:-<20} {:-<15} {:-<18} {:-<10} {:-<20} {:-<12} {:-<64}\n", "", "", "", "", "", "", "", "");
@@ -573,6 +586,9 @@ int runInspect(const CLIOptions& opts) {
                 f.findingId, f.runId, f.userId,
                 toString(f.type), toString(f.severity),
                 f.detectedAt, toString(f.status), f.integrityHash);
+            if (!f.detail.empty()) { // JSON-quoted so feed text cannot forge output lines.
+                std::cout << "  Detail: " << nlohmann::json(f.detail).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
+            }
             if (f.status == FindingStatus::Closed) {
                 std::cout << std::format("  Closed by {} at {}: {}\n",
                     f.statusUpdatedBy, f.statusUpdatedAt, f.closureReason);
@@ -741,24 +757,15 @@ int runVerify(const CLIOptions& opts) { // NOLINT(readability-function-cognitive
             return 1;
         }
 
-        // Determine HMAC key to use for verification (never log the value).
-        std::string hmacKey;
-        if (opts.verifyHmacKey.has_value() && !opts.verifyHmacKey.value().empty()) {
-            hmacKey = opts.verifyHmacKey.value();
-            SPDLOG_DEBUG("Using caller-supplied HMAC key for verification");
-        } else {
-            hmacKey = cfg.security.hmacKey;
-            SPDLOG_DEBUG("Using configured HMAC key for verification (supplied: {})",
-                         opts.verifyHmacKey.has_value() ? "yes" : "no");
-        }
-        if (hmacKey.empty()) {
+        if (cfg.security.hmacKey.empty()) {
             std::cerr << "A 256-bit HMAC key is required to verify a run.\n";
             return 1;
         }
 
         // Verify each finding's hash
         bool allValid = true;
-        Reconciler reconciler(nullptr, hmacKey, &cfg.policy);
+        Reconciler reconciler(nullptr, cfg.security.hmacKey, &cfg.policy);
+        const bool signedDetails = manifest.algorithmVersion >= 3;
         std::vector<std::string> hashes;
         hashes.reserve(findings.size());
 
@@ -771,9 +778,11 @@ int runVerify(const CLIOptions& opts) { // NOLINT(readability-function-cognitive
                 hashes.push_back(f.integrityHash);
                 
                 std::string computedHash = reconciler.findingSignature(
-                    opts.verifyRunId, f.userId, f.type, f.severity, f.detectedAt);
-                
-                if (computedHash.size() == f.integrityHash.size() &&
+                    opts.verifyRunId, f.userId, f.type, f.severity, f.detectedAt,
+                    signedDetails ? std::optional<std::string_view>(f.detail) : std::nullopt);
+
+                // V2 signatures do not cover a detail, so one present there was added later.
+                if ((signedDetails || f.detail.empty()) && computedHash.size() == f.integrityHash.size() &&
                     CRYPTO_memcmp(computedHash.data(), f.integrityHash.data(), computedHash.size()) == 0) {
                     std::cout << "  [" << (i + 1) << "/" << findings.size() << "] OK: " << f.userId
                               << " (" << std::string(toString(f.type)) << ", " << std::string(toString(f.severity)) << ")\n";
@@ -782,6 +791,7 @@ int runVerify(const CLIOptions& opts) { // NOLINT(readability-function-cognitive
                               << " (" << std::string(toString(f.type)) << ", " << std::string(toString(f.severity)) << ")\n"
                               << "    Expected: " << f.integrityHash << "\n"
                               << "    Computed: " << computedHash << "\n";
+                    if (!signedDetails && !f.detail.empty()) std::cerr << "    Detail was added after this run was signed.\n";
                     allValid = false;
                 }
             }
@@ -793,7 +803,9 @@ int runVerify(const CLIOptions& opts) { // NOLINT(readability-function-cognitive
             return 1;
         }
 
-        const std::string computedManifest = reconciler.manifestSignature(opts.verifyRunId, hashes);
+        const std::string computedManifest = signedDetails
+            ? reconciler.manifestSignature(runResult.value(), hashes)
+            : reconciler.manifestSignature(opts.verifyRunId, hashes);
         if (computedManifest.size() != manifest.signature.size() ||
             CRYPTO_memcmp(computedManifest.data(), manifest.signature.data(), computedManifest.size()) != 0) {
             std::cerr << "Run manifest signature mismatch.\n";

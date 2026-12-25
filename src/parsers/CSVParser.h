@@ -3,7 +3,6 @@
 #include "../core/Result.h"
 #include <unordered_map>
 #include <string>
-#include <functional>
 #include <istream>
 #include <filesystem>
 #include <optional>
@@ -18,7 +17,6 @@ struct CSVParseResult {
     // Quarantined malformed rows for inspection
     struct QuarantinedRow {
         size_t rowNumber;
-        std::string rawLine;
         std::string reason;
         std::optional<std::string> id;
     };
@@ -27,18 +25,13 @@ struct CSVParseResult {
 
 class CSVParser {
 public:
-    using RowCallback = std::function<void(const std::vector<std::string>&)>;
-
-    static Result<CSVParseResult> parse(const std::string& csv, bool idCaseSensitive = false);
-    static Result<void> parseStream(std::istream& input, const RowCallback& callback);
+    static Result<CSVParseResult> parse(const std::string& csv, bool idCaseSensitive = false,
+                                        bool requireHeader = false);
     // Streams straight from disk: peaks at the identity map only, never
     // holding both the raw file contents and the map in memory at once.
     static Result<CSVParseResult> parseFile(const std::filesystem::path& path, bool idCaseSensitive = false);
-    static Result<std::string> loadFromFile(const std::string& path);
-    static Result<std::string> loadFromFile(const std::filesystem::path& path);
 
 private:
-    static bool isHeaderLine(const std::string& line);
     static std::vector<std::string> parseRow(const std::string& line);
-    static Result<CSVParseResult> parseFromStream(std::istream& input, bool idCaseSensitive);
+    static Result<CSVParseResult> parseFromStream(std::istream& input, bool idCaseSensitive, bool requireHeader);
 };

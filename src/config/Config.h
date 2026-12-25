@@ -71,9 +71,7 @@ struct Config {
 };
 
 Result<Config> loadConfig(const std::optional<std::filesystem::path>& explicitPath = std::nullopt);
-std::filesystem::path getDefaultConfigPath();
 std::filesystem::path getDefaultDatabasePath();
-std::filesystem::path getDefaultLogDirectory();
 
 // Config parsing functions (for testing)
 Result<LogLevel> parseLogLevel(const std::string& s);

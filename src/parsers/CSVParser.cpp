@@ -1,5 +1,7 @@
 #include "CSVParser.h"
 #include "core/IdentityId.h"
+#include <cstdint>
+#include <limits>
 #include <sstream>
 #include <fstream>
 #include <vector>
@@ -47,19 +49,37 @@ bool validUtf8(const std::string& text) { // NOLINT(readability-function-cogniti
 }
 // NOLINTEND(readability-magic-numbers)
 
-bool balancedQuotes(const std::string& record) {
+enum class QuoteState : std::uint8_t { Closed, Open, Invalid };
+
+// A quote may only open a field, and a closing quote must end it. Anything else
+// would let a stray quote swallow the following rows.
+QuoteState scanQuotes(const std::string& record) {
     bool quoted = false;
+    bool fieldStart = true;
     for (size_t i = 0; i < record.size(); ++i) {
-        if (record[i] != '"') continue;
-        if (quoted && i + 1 < record.size() && record[i + 1] == '"') { ++i; continue; }
-        quoted = !quoted;
+        const char c = record[i];
+        if (quoted) {
+            if (c != '"') continue;
+            if (i + 1 < record.size() && record[i + 1] == '"') { ++i; continue; }
+            if (i + 1 < record.size() && record[i + 1] != ',') return QuoteState::Invalid;
+            quoted = false;
+        } else if (c == '"') {
+            if (!fieldStart) return QuoteState::Invalid;
+            quoted = true;
+            fieldStart = false;
+        } else {
+            fieldStart = c == ',';
+        }
     }
-    return !quoted;
-}
+    return quoted ? QuoteState::Open : QuoteState::Closed;
 }
 
-bool CSVParser::isHeaderLine(const std::string& line) {
-    return trimAndLower(line) == "id,name,department";
+// Reads one physical line and drops the CR of a CRLF line ending.
+bool readLine(std::istream& input, std::string& line) {
+    if (!std::getline(input, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+}
 }
 
 std::vector<std::string> CSVParser::parseRow(const std::string& line) {
@@ -84,31 +104,27 @@ std::vector<std::string> CSVParser::parseRow(const std::string& line) {
         }
     }
     cols.push_back(current);
-    for (auto& col : cols) {
-        if (!col.empty() && col.back() == '\r') col.pop_back();
-    }
     return cols;
 }
 
 namespace {
-#include <limits>
-
 // Column positions resolved either positionally (no header row) or by
 // header name (order-independent). max() = unresolved (positional fallback).
 struct ColumnMap {
     std::size_t id = 0;
     std::size_t name = 1;
     std::size_t department = 2;
-    bool fromHeader = false;
 };
 
 static constexpr std::size_t INVALID_IDX = std::numeric_limits<std::size_t>::max();
 
-bool hasIdField(const std::vector<std::string>& cols) {
-    for (const auto& c : cols) {
-        if (trimAndLower(c) == "id") return true;
-    }
-    return false;
+// Any known column name marks a header, so a renamed column fails the schema
+// check below instead of being read as a person.
+bool looksLikeHeader(const std::vector<std::string>& cols) {
+    return std::any_of(cols.begin(), cols.end(), [](const std::string& col) {
+        const std::string name = trimAndLower(col);
+        return name == "id" || name == "name" || name == "department";
+    });
 }
 
 // Fail-closed schema check (I1): a header row must name every required
@@ -130,24 +146,24 @@ Result<ColumnMap> mapHeaderColumns(const std::vector<std::string>& header) {
         return Result<ColumnMap>::err(Error{ "VALIDATION_SCHEMA",
             "CSV header is missing required column(s): " + missing });
     }
-    map.fromHeader = true;
     return Result<ColumnMap>::ok(map);
 }
 }
 
-Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCaseSensitive) { // NOLINT(readability-function-cognitive-complexity)
+Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCaseSensitive, bool requireHeader) { // NOLINT(readability-function-cognitive-complexity)
     CSVParseResult result;
     std::string line;
     bool firstNonEmpty = true;
     ColumnMap columns;
     size_t lineNumber = 0;
+    size_t expectedColumns = 0;
 
     // UTF-8 BOM bytes (EF BB BF) stripped from the first line if present.
     constexpr unsigned char kBom0 = 0xEF; // NOLINT(readability-magic-numbers)
     constexpr unsigned char kBom1 = 0xBB; // NOLINT(readability-magic-numbers)
     constexpr unsigned char kBom2 = 0xBF; // NOLINT(readability-magic-numbers)
     constexpr size_t kBomLen = 3;
-    while (std::getline(input, line)) {
+    while (readLine(input, line)) {
         ++lineNumber;
         if (line.empty()) continue;
 
@@ -161,9 +177,10 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
 
         if (line.empty()) continue;
 
-        while (!balancedQuotes(line)) {
+        QuoteState quotes = scanQuotes(line);
+        while (quotes == QuoteState::Open) {
             std::string continuation;
-            if (!std::getline(input, continuation)) {
+            if (!readLine(input, continuation)) {
                 return Result<CSVParseResult>::err(Error{"CSV_QUOTES", "Unterminated quoted field at line " + std::to_string(lineNumber)});
             }
             ++lineNumber;
@@ -172,6 +189,10 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
             }
             line += '\n';
             line += continuation;
+            quotes = scanQuotes(line);
+        }
+        if (quotes == QuoteState::Invalid) {
+            return Result<CSVParseResult>::err(Error{"CSV_QUOTES", "Misplaced quote in the record ending at line " + std::to_string(lineNumber)});
         }
         if (line.size() > kMaxRecordBytes || !validUtf8(line)) {
             return Result<CSVParseResult>::err(Error{"CSV_ENCODING", "Invalid or oversized UTF-8 CSV record at line " + std::to_string(lineNumber)});
@@ -181,10 +202,9 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
 
         if (firstNonEmpty) {
             firstNonEmpty = false;
-            if (isHeaderLine(line)) {
-                continue; // Legacy exact header: positional layout assumed.
-            }
-            if (hasIdField(cols)) {
+            constexpr size_t kRequiredColumns = 3;
+            expectedColumns = std::max(kRequiredColumns, cols.size());
+            if (looksLikeHeader(cols)) {
                 // Header row with (possibly reordered) column names.
                 auto mapResult = mapHeaderColumns(cols);
                 if (mapResult.hasError()) {
@@ -193,15 +213,25 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
                 columns = mapResult.value();
                 continue;
             }
+            if (requireHeader) {
+                return Result<CSVParseResult>::err(Error{ "VALIDATION_SCHEMA",
+                    "CSV must start with a header row naming id, name and department" });
+            }
         }
         ++result.totalRows;
 
         const std::size_t need = std::max({columns.id, columns.name, columns.department});
         const std::string id = cols.size() > columns.id
             ? normalizeIdentityId(cols[columns.id], idCaseSensitive) : std::string{};
-        if (cols.size() > need) {
+        if (cols.size() > need && cols.size() != expectedColumns) {
+            // A stray or missing comma shifts every later column, so the ID is
+            // only trustworthy when it is the first one.
+            result.quarantinedRows.emplace_back(lineNumber, "unexpected column count (got " + std::to_string(cols.size()) + ", expected " + std::to_string(expectedColumns) + ")",
+                columns.id != 0 || id.empty() ? std::nullopt : std::optional<std::string>{id});
+            ++result.malformedRows;
+        } else if (cols.size() > need) {
             if (id.empty()) {
-                result.quarantinedRows.emplace_back(lineNumber, line, "empty id", std::nullopt);
+                result.quarantinedRows.emplace_back(lineNumber, "empty id", std::nullopt);
                 ++result.malformedRows;
             } else {
                 auto [it, inserted] = result.identities.try_emplace(
@@ -220,10 +250,10 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
                 if (!c.empty()) { anyContent = true; break; }
             }
             if (anyContent) {
-                result.quarantinedRows.emplace_back(lineNumber, line, "insufficient columns (got " + std::to_string(cols.size()) + ", need " + std::to_string(need + 1) + ")",
+                result.quarantinedRows.emplace_back(lineNumber, "insufficient columns (got " + std::to_string(cols.size()) + ", need " + std::to_string(need + 1) + ")",
                     id.empty() ? std::nullopt : std::optional<std::string>{id});
             } else {
-                result.quarantinedRows.emplace_back(lineNumber, line, "empty row", std::nullopt);
+                result.quarantinedRows.emplace_back(lineNumber, "empty row", std::nullopt);
             }
             ++result.malformedRows;
         }
@@ -231,9 +261,9 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
     return Result<CSVParseResult>::ok(std::move(result));
 }
 
-Result<CSVParseResult> CSVParser::parse(const std::string& csv, bool idCaseSensitive) {
+Result<CSVParseResult> CSVParser::parse(const std::string& csv, bool idCaseSensitive, bool requireHeader) {
     std::stringstream ss(csv);
-    return parseFromStream(ss, idCaseSensitive);
+    return parseFromStream(ss, idCaseSensitive, requireHeader);
 }
 
 Result<CSVParseResult> CSVParser::parseFile(const std::filesystem::path& path, bool idCaseSensitive) {
@@ -241,69 +271,9 @@ Result<CSVParseResult> CSVParser::parseFile(const std::filesystem::path& path, b
     if (!file.is_open()) {
         return Result<CSVParseResult>::err(Error{ "FILE_OPEN", "Unable to open file: " + path.string() });
     }
-    auto result = parseFromStream(file, idCaseSensitive);
+    auto result = parseFromStream(file, idCaseSensitive, false);
     if (file.bad()) {
         return Result<CSVParseResult>::err(Error{ "FILE_READ", "Failed to read file: " + path.string() });
     }
     return result;
-}
-
-Result<void> CSVParser::parseStream(std::istream& input, const RowCallback& callback) { // NOLINT(readability-function-cognitive-complexity): structured parsing lives in parseFromStream
-    std::string line;
-    bool firstNonEmpty = true;
-    size_t lineNum = 0;
-
-    while (std::getline(input, line)) {
-        ++lineNum;
-        if (line.empty()) continue;
-
-        while (!balancedQuotes(line)) {
-            std::string continuation;
-            if (!std::getline(input, continuation)) {
-                return Result<void>::err(Error{"CSV_QUOTES", "Unterminated quoted field at line " + std::to_string(lineNum)});
-            }
-            ++lineNum;
-            if (line.size() + continuation.size() + 1 > kMaxRecordBytes) {
-                return Result<void>::err(Error{"CSV_SIZE", "CSV record exceeds one MiB"});
-            }
-            line += '\n';
-            line += continuation;
-        }
-        if (line.size() > kMaxRecordBytes || !validUtf8(line)) {
-            return Result<void>::err(Error{"CSV_ENCODING", "Invalid or oversized UTF-8 CSV record at line " + std::to_string(lineNum)});
-        }
-
-        if (firstNonEmpty && isHeaderLine(line)) {
-            firstNonEmpty = false;
-            continue;
-        }
-        firstNonEmpty = false;
-
-        std::vector<std::string> cols = parseRow(line);
-        constexpr size_t kRequiredColumns = 3;
-        if (cols.size() >= kRequiredColumns && !cols[0].empty()) {
-            callback(cols);
-        } else if (!cols.empty() && !cols[0].empty()) {
-            SPDLOG_WARN("Line {}: insufficient columns (got {}, need 3)", lineNum, cols.size());
-        }
-    }
-    return Result<void>::ok();
-}
-
-Result<std::string> CSVParser::loadFromFile(const std::string& path) {
-    return loadFromFile(std::filesystem::path(path));
-}
-
-Result<std::string> CSVParser::loadFromFile(const std::filesystem::path& path) {
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        return Result<std::string>::err(Error{ "FILE_OPEN", "Unable to open file: " + path.string() });
-    }
-
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    if (!file) {
-        return Result<std::string>::err(Error{ "FILE_READ", "Failed to read file: " + path.string() });
-    }
-    return Result<std::string>::ok(buffer.str());
 }

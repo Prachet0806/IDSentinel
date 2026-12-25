@@ -10,6 +10,10 @@ struct RunRecord {
     std::string sourceSystem;
     std::string targetSystem;
     std::optional<size_t> hrIdentityCount;
+    std::optional<size_t> targetIdentityCount;
+    // Accounts that could not be judged because their row was quarantined.
+    std::optional<size_t> indeterminateOrphanCount;
+    std::optional<size_t> indeterminateMissingCount;
 };
 
 struct ViolationRecord {
@@ -17,6 +21,7 @@ struct ViolationRecord {
     ViolationType type;
     Severity severity;
     std::string detectedAt;
+    std::string detail;
 };
 
 class IViolationStore {

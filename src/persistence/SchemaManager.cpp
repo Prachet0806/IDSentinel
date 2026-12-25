@@ -176,6 +176,37 @@ constexpr const char* kV3Schema = R"SQL(
     END;
 )SQL";
 
+// v4: run totals and finding details become part of the signed evidence.
+// violation_history only repeated finding_evidence, so it is now a view.
+constexpr const char* kV4Schema = R"SQL(
+    ALTER TABLE recon_runs ADD COLUMN target_identity_count INTEGER CHECK(target_identity_count >= 0);
+    ALTER TABLE recon_runs ADD COLUMN indeterminate_orphans INTEGER CHECK(indeterminate_orphans >= 0);
+    ALTER TABLE recon_runs ADD COLUMN indeterminate_missing INTEGER CHECK(indeterminate_missing >= 0);
+    ALTER TABLE finding_evidence ADD COLUMN detail TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE run_manifests_new (
+        run_id TEXT PRIMARY KEY REFERENCES recon_runs(run_id),
+        algorithm_version INTEGER NOT NULL CHECK(algorithm_version IN (2, 3)),
+        expected_count INTEGER NOT NULL CHECK(expected_count >= 0),
+        signature TEXT NOT NULL
+    );
+    INSERT INTO run_manifests_new(run_id,algorithm_version,expected_count,signature)
+        SELECT run_id,algorithm_version,expected_count,signature FROM run_manifests;
+    DROP TABLE run_manifests;
+    ALTER TABLE run_manifests_new RENAME TO run_manifests;
+    CREATE TRIGGER trg_manifest_no_update
+    BEFORE UPDATE ON run_manifests BEGIN SELECT RAISE(ABORT, 'run manifest is immutable'); END;
+    CREATE TRIGGER trg_manifest_no_delete
+    BEFORE DELETE ON run_manifests BEGIN SELECT RAISE(ABORT, 'run manifest is immutable'); END;
+
+    DROP TRIGGER trg_update_history;
+    DROP TABLE violation_history;
+    CREATE VIEW violation_history AS
+        SELECT user_id, violation_type, MIN(detected_at) AS first_detected,
+               MAX(detected_at) AS last_detected, COUNT(*) AS occurrence_count
+        FROM finding_evidence GROUP BY user_id, violation_type;
+)SQL";
+
 } // namespace
 
 Result<void> SchemaManager::exec(sqlite3* db, const std::string& sql, const std::string& context) { // NOLINT(bugprone-easily-swappable-parameters): SQL and context roles are labeled at every call
@@ -303,6 +334,7 @@ Result<void> SchemaManager::migrate(sqlite3* db) { // NOLINT(readability-functio
             if (auto r = exec(db, kV3Schema, "apply v3 schema"); r.hasError()) return rollback(r.error());
         }
     }
+    if (auto r = exec(db, kV4Schema, "apply v4 schema"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db, kVersionTable, "create schema_version"); r.hasError()) return rollback(r.error());
     if (auto r = exec(db,
             "INSERT OR REPLACE INTO schema_version(version) VALUES (" +

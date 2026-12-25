@@ -7,7 +7,9 @@
 #include <cstdint>
 
 namespace {
-constexpr int kDetectedAtBindIndex = 6; // NOLINT(readability-magic-numbers): sixth INSERT parameter
+constexpr const char* kInsertFindingSql =
+    "INSERT INTO finding_evidence (run_id, user_id, violation_type, severity, integrity_hash, detected_at, detail) "
+    "VALUES (?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP), ?);";
 }
 
 ComplianceStore::ComplianceStore(const std::filesystem::path& dbPath, bool walMode, int busyTimeoutMs)
@@ -30,7 +32,7 @@ Result<void> ComplianceStore::execSimple(const std::string& sql, const std::stri
 }
 
 Result<void> ComplianceStore::bindText(sqlite3_stmt* stmt, int index, const std::string& value) {
-    int rc = sqlite3_bind_text(stmt, index, value.c_str(), -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_bind_text64(stmt, index, value.data(), value.size(), SQLITE_TRANSIENT, SQLITE_UTF8);
     if (rc != SQLITE_OK) {
         SPDLOG_ERROR("SQLite bind text failed at index {}: {}", index, sqlite3_errmsg(db_));
         return Result<void>::err(Error{ "SQLITE_BIND", "bind text index " + std::to_string(index) });
@@ -105,6 +107,11 @@ Result<void> ComplianceStore::openForWrite() {
         closeDatabase();
         return r;
     }
+    // Trigger inserts use per-statement scratch files; on disk they make large runs several times slower.
+    if (auto r = execSimple("PRAGMA temp_store = MEMORY;", "Keep scratch data in memory"); r.hasError()) {
+        closeDatabase();
+        return r;
+    }
     if (walMode_) {
         if (auto r = execSimple("PRAGMA journal_mode = WAL;", "Enable WAL mode"); r.hasError()) {
             closeDatabase();
@@ -150,10 +157,9 @@ Result<void> ComplianceStore::openReadOnly() {
 }
 
 Result<void> ComplianceStore::startRun(const RunRecord& record) {
-    const char* sql = "INSERT INTO recon_runs (run_id, source_system, target_system, status, hr_identity_count) VALUES (?, ?, ?, 'RUNNING', ?);";
-    if (record.hrIdentityCount && *record.hrIdentityCount > static_cast<size_t>((std::numeric_limits<sqlite3_int64>::max)())) {
-        return Result<void>::err(Error{"VALIDATION", "HR identity count exceeds SQLite integer range"});
-    }
+    const char* sql = "INSERT INTO recon_runs (run_id, source_system, target_system, status, hr_identity_count,"
+                      " target_identity_count, indeterminate_orphans, indeterminate_missing)"
+                      " VALUES (?, ?, ?, 'RUNNING', ?, ?, ?, ?);";
     sqlite3_stmt* stmt = nullptr;
 
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
@@ -165,10 +171,15 @@ Result<void> ComplianceStore::startRun(const RunRecord& record) {
     if (auto r = bindText(stmt, 1, record.runId); r.hasError()) { cleanup(); return r; }
     if (auto r = bindText(stmt, 2, record.sourceSystem); r.hasError()) { cleanup(); return r; }
     if (auto r = bindText(stmt, 3, record.targetSystem); r.hasError()) { cleanup(); return r; }
-    const int countRc = record.hrIdentityCount
-        ? sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(*record.hrIdentityCount))
-        : sqlite3_bind_null(stmt, 4);
-    if (countRc != SQLITE_OK) { cleanup(); return Result<void>::err(Error{"SQLITE_BIND", sqlite3_errmsg(db_)}); }
+    int index = 3;
+    for (const auto& count : {record.hrIdentityCount, record.targetIdentityCount,
+                              record.indeterminateOrphanCount, record.indeterminateMissingCount}) {
+        ++index;
+        const int countRc = count
+            ? sqlite3_bind_int64(stmt, index, static_cast<sqlite3_int64>(*count))
+            : sqlite3_bind_null(stmt, index);
+        if (countRc != SQLITE_OK) { cleanup(); return Result<void>::err(Error{"SQLITE_BIND", sqlite3_errmsg(db_)}); }
+    }
 
     int rc = sqlite3_step(stmt);
     cleanup();
@@ -235,37 +246,31 @@ Result<void> ComplianceStore::rollbackTransaction() {
     return r;
 }
 
-Result<void> ComplianceStore::logViolation(const ViolationRecord& record, const std::string& runId, const std::string& integrityHash) {
-    const char* sql = "INSERT INTO finding_evidence (run_id, user_id, violation_type, severity, integrity_hash, detected_at) "
-                      "VALUES (?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP));";
-    sqlite3_stmt* stmt = nullptr;
-
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Result<void>::err(Error{ "SQLITE_PREPARE", sqlite3_errmsg(db_) });
+Result<void> ComplianceStore::insertFinding(sqlite3_stmt* stmt, const ViolationRecord& record, const std::string& runId, const std::string& integrityHash) {
+    int index = 0;
+    for (const std::string& value : {runId, record.userId, std::string(toString(record.type)),
+                                     std::string(toString(record.severity)), integrityHash,
+                                     record.detectedAt, record.detail}) {
+        if (auto r = bindText(stmt, ++index, value); r.hasError()) return r;
     }
-
-    auto cleanup = [&] { sqlite3_finalize(stmt); };
-
-    if (auto r = bindText(stmt, 1, runId); r.hasError()) { cleanup(); return r; }
-    if (auto r = bindText(stmt, 2, record.userId); r.hasError()) { cleanup(); return r; }
-    if (auto r = bindText(stmt, 3, std::string(toString(record.type))); r.hasError()) { cleanup(); return r; }
-    if (auto r = bindText(stmt, 4, std::string(toString(record.severity))); r.hasError()) { cleanup(); return r; }
-    if (auto r = bindText(stmt, 5, integrityHash); r.hasError()) { cleanup(); return r; }
-    if (auto r = bindText(stmt, kDetectedAtBindIndex, record.detectedAt); r.hasError()) { cleanup(); return r; }
-
-    int rc = sqlite3_step(stmt);
-    cleanup();
-
-    if (rc != SQLITE_DONE) {
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
         return Result<void>::err(Error{ "SQLITE_EXEC", sqlite3_errmsg(db_) });
     }
     return Result<void>::ok();
 }
 
+Result<void> ComplianceStore::logViolation(const ViolationRecord& record, const std::string& runId, const std::string& integrityHash) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kInsertFindingSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<void>::err(Error{ "SQLITE_PREPARE", sqlite3_errmsg(db_) });
+    }
+    auto result = insertFinding(stmt, record, runId, integrityHash);
+    sqlite3_finalize(stmt);
+    return result;
+}
+
 Result<void> ComplianceStore::prepareBulkInsert() {
-    const char* sql = "INSERT INTO finding_evidence (run_id, user_id, violation_type, severity, integrity_hash, detected_at) "
-                      "VALUES (?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP));";
-    if (sqlite3_prepare_v2(db_, sql, -1, &bulkStmt_, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, kInsertFindingSql, -1, &bulkStmt_, nullptr) != SQLITE_OK) {
         return Result<void>::err(Error{ "SQLITE_PREPARE_BULK", sqlite3_errmsg(db_) });
     }
     return Result<void>::ok();
@@ -276,19 +281,7 @@ Result<void> ComplianceStore::bulkInsertViolation(const ViolationRecord& record,
 
     sqlite3_reset(bulkStmt_);
     sqlite3_clear_bindings(bulkStmt_);
-
-    if (auto r = bindText(bulkStmt_, 1, runId); r.hasError()) return r;
-    if (auto r = bindText(bulkStmt_, 2, record.userId); r.hasError()) return r;
-    if (auto r = bindText(bulkStmt_, 3, std::string(toString(record.type))); r.hasError()) return r;
-    if (auto r = bindText(bulkStmt_, 4, std::string(toString(record.severity))); r.hasError()) return r;
-    if (auto r = bindText(bulkStmt_, 5, integrityHash); r.hasError()) return r;
-    if (auto r = bindText(bulkStmt_, kDetectedAtBindIndex, record.detectedAt); r.hasError()) return r;
-
-    int rc = sqlite3_step(bulkStmt_);
-    if (rc != SQLITE_DONE) {
-        return Result<void>::err(Error{ "SQLITE_EXEC_BULK", sqlite3_errmsg(db_) });
-    }
-    return Result<void>::ok();
+    return insertFinding(bulkStmt_, record, runId, integrityHash);
 }
 
 Result<void> ComplianceStore::finalizeBulkInsert() {
@@ -304,7 +297,14 @@ namespace {
 // SQL NULL; dereferencing it is undefined behavior.
 std::string columnText(sqlite3_stmt* stmt, int index) {
     const unsigned char* text = sqlite3_column_text(stmt, index);
-    return text ? reinterpret_cast<const char*>(text) : "";
+    if (text == nullptr) return {};
+    // Use the stored length: a NUL inside a value must survive for signature checks.
+    return {reinterpret_cast<const char*>(text), static_cast<size_t>(sqlite3_column_bytes(stmt, index))};
+}
+
+std::optional<size_t> columnCount(sqlite3_stmt* stmt, int index) {
+    if (sqlite3_column_type(stmt, index) == SQLITE_NULL) return std::nullopt;
+    return static_cast<size_t>(sqlite3_column_int64(stmt, index));
 }
 }
 
@@ -325,11 +325,16 @@ Result<bool> ComplianceStore::runExists(const std::string& runId) {
 }
 
 Result<RunInfo> ComplianceStore::getRun(const std::string& runId) {
-    const char* sql = "SELECT run_id, source_system, target_system, started_at,"
-                      " completed_at, status, total_violations"
-                      " FROM recon_runs WHERE run_id = ?;";
+    auto version = SchemaManager::currentVersion(db_);
+    if (version.hasError()) return Result<RunInfo>::err(version.error());
+    // Read-only opens never migrate, so older schemas lack the newer columns.
+    const std::string sql = std::string("SELECT run_id, source_system, target_system, started_at,"
+                                        " completed_at, status, total_violations, ") +
+        (version.value() >= 3 ? "hr_identity_count" : "NULL") +
+        (version.value() >= 4 ? ", target_identity_count, indeterminate_orphans, indeterminate_missing" : ", NULL, NULL, NULL") +
+        " FROM recon_runs WHERE run_id = ?;";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return Result<RunInfo>::err(Error{ "SQLITE_PREPARE", sqlite3_errmsg(db_) });
     }
     auto cleanup = [&] { sqlite3_finalize(stmt); };
@@ -356,7 +361,13 @@ Result<RunInfo> ComplianceStore::getRun(const std::string& runId) {
         cleanup();
         return Result<RunInfo>::err(Error{ "DATA_CORRUPT", e.what() });
     }
-    info.totalViolations = sqlite3_column_int(stmt, 6); // NOLINT(readability-magic-numbers): SQL projection column index
+    // NOLINTBEGIN(readability-magic-numbers): SQL projection column indexes
+    info.totalViolations = sqlite3_column_int(stmt, 6);
+    info.hrIdentityCount = columnCount(stmt, 7);
+    info.targetIdentityCount = columnCount(stmt, 8);
+    info.indeterminateOrphanCount = columnCount(stmt, 9);
+    info.indeterminateMissingCount = columnCount(stmt, 10);
+    // NOLINTEND(readability-magic-numbers)
     cleanup();
     return Result<RunInfo>::ok(std::move(info));
 }
@@ -366,21 +377,17 @@ Result<std::vector<FindingView>> ComplianceStore::queryFindings(
 ) {
     auto version = SchemaManager::currentVersion(db_);
     if (version.hasError()) return Result<std::vector<FindingView>>::err(version.error());
-    const char* sql = version.value() >= 3 ?
-        "SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
-        " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, s.closure_reason"
-        " FROM finding_evidence e"
-        " JOIN finding_status s ON s.finding_id = e.finding_id"
-        " WHERE e.run_id = ?"
-        " ORDER BY e.finding_id LIMIT ? OFFSET ?;" :
-        "SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
-        " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, NULL"
+    const std::string sql =
+        std::string("SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
+                    " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, ") +
+        (version.value() >= 3 ? "s.closure_reason" : "NULL") +
+        (version.value() >= 4 ? ", e.detail" : ", NULL") +
         " FROM finding_evidence e"
         " JOIN finding_status s ON s.finding_id = e.finding_id"
         " WHERE e.run_id = ?"
         " ORDER BY e.finding_id LIMIT ? OFFSET ?;";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         return Result<std::vector<FindingView>>::err(Error{ "SQLITE_PREPARE", sqlite3_errmsg(db_) });
     }
     auto cleanup = [&] { sqlite3_finalize(stmt); };
@@ -413,6 +420,7 @@ Result<std::vector<FindingView>> ComplianceStore::queryFindings(
         f.statusUpdatedAt = columnText(stmt, 8); // NOLINT(readability-magic-numbers): SQL projection column index
         f.statusUpdatedBy = columnText(stmt, 9); // NOLINT(readability-magic-numbers): SQL projection column index
         f.closureReason = columnText(stmt, 10); // NOLINT(readability-magic-numbers): SQL projection column index
+        f.detail = columnText(stmt, 11); // NOLINT(readability-magic-numbers): SQL projection column index
         findings.emplace_back(std::move(f));
     }
     cleanup();
@@ -443,7 +451,7 @@ Result<int> ComplianceStore::countFindings(const std::string& runId) {
 
 Result<void> ComplianceStore::sealRun(const std::string& runId, int expectedCount, const std::string& signature) {
     if (!inTransaction_) return Result<void>::err(Error{"TRANSACTION", "Run sealing requires an active transaction"});
-    const char* sql = "INSERT INTO run_manifests(run_id, algorithm_version, expected_count, signature) VALUES (?, 2, ?, ?);";
+    const char* sql = "INSERT INTO run_manifests(run_id, algorithm_version, expected_count, signature) VALUES (?, 3, ?, ?);";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return Result<void>::err(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
@@ -461,7 +469,7 @@ Result<void> ComplianceStore::sealRun(const std::string& runId, int expectedCoun
 }
 
 Result<std::optional<RunManifest>> ComplianceStore::getRunManifest(const std::string& runId) {
-    const char* sql = "SELECT expected_count, signature FROM run_manifests WHERE run_id=? AND algorithm_version=2;";
+    const char* sql = "SELECT expected_count, signature, algorithm_version FROM run_manifests WHERE run_id=? AND algorithm_version IN (2, 3);";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return Result<std::optional<RunManifest>>::err(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
@@ -479,21 +487,30 @@ Result<std::optional<RunManifest>> ComplianceStore::getRunManifest(const std::st
         sqlite3_finalize(stmt);
         return Result<std::optional<RunManifest>>::err(Error{"SQLITE_EXEC", sqlite3_errmsg(db_)});
     }
-    RunManifest manifest{sqlite3_column_int(stmt, 0), columnText(stmt, 1)};
+    RunManifest manifest{sqlite3_column_int(stmt, 0), columnText(stmt, 1), sqlite3_column_int(stmt, 2)};
     sqlite3_finalize(stmt);
     return Result<std::optional<RunManifest>>::ok(std::move(manifest));
 }
 
 Result<std::optional<size_t>> ComplianceStore::latestSuccessfulHrCount() {
+    return latestSuccessfulCount("hr_identity_count", 3);
+}
+
+Result<std::optional<size_t>> ComplianceStore::latestSuccessfulTargetCount() {
+    return latestSuccessfulCount("target_identity_count", 4);
+}
+
+// column is always one of the literals above, never user input.
+Result<std::optional<size_t>> ComplianceStore::latestSuccessfulCount(const std::string& column, int sinceVersion) {
     auto version = SchemaManager::currentVersion(db_);
     if (version.hasError()) return Result<std::optional<size_t>>::err(version.error());
-    if (version.value() < 3) return Result<std::optional<size_t>>::ok(std::nullopt);
-    const char* sql =
-        "SELECT hr_identity_count FROM recon_runs"
-        " WHERE status='SUCCESS' AND hr_identity_count > 0"
+    if (version.value() < sinceVersion) return Result<std::optional<size_t>>::ok(std::nullopt);
+    const std::string sql =
+        "SELECT " + column + " FROM recon_runs"
+        " WHERE status='SUCCESS' AND " + column + " > 0"
         " ORDER BY completed_at DESC, rowid DESC LIMIT 1;";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK)
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
         return Result<std::optional<size_t>>::err(Error{"SQLITE_PREPARE", sqlite3_errmsg(db_)});
     const int rc = sqlite3_step(stmt);
     if (rc == SQLITE_DONE) {
@@ -507,7 +524,7 @@ Result<std::optional<size_t>> ComplianceStore::latestSuccessfulHrCount() {
     const sqlite3_int64 count = sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
     if (count < 0 || static_cast<std::uint64_t>(count) > (std::numeric_limits<size_t>::max)())
-        return Result<std::optional<size_t>>::err(Error{"DATA_CORRUPT", "Invalid previous HR identity count"});
+        return Result<std::optional<size_t>>::err(Error{"DATA_CORRUPT", "Invalid previous identity count"});
     return Result<std::optional<size_t>>::ok(static_cast<size_t>(count));
 }
 

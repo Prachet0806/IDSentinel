@@ -27,7 +27,7 @@ TEST_CASE("Reconciler seals complete and empty finding sets", "[reconciler][mani
     REQUIRE(cleanManifest.hasValue());
     REQUIRE(cleanManifest.value().has_value());
     REQUIRE(cleanManifest.value()->expectedCount == 0);
-    REQUIRE(cleanManifest.value()->signature == reconciler.manifestSignature(clean.value().runId, {}));
+    REQUIRE(cleanManifest.value()->signature == reconciler.manifestSignature(store.getRun(clean.value().runId).value(), {}));
 
     target.emplace("999", Identity{"999", "Unexpected", "Unknown"});
     auto withFinding = reconciler.runReconciliation(hr, target);
@@ -39,10 +39,11 @@ TEST_CASE("Reconciler seals complete and empty finding sets", "[reconciler][mani
     auto manifest = store.getRunManifest(withFinding.value().runId);
     REQUIRE(manifest.hasValue());
     REQUIRE(manifest.value().has_value());
+    REQUIRE(findings.value()[0].detail == "Unexpected");
     REQUIRE(manifest.value()->expectedCount == 1);
     REQUIRE(manifest.value()->signature == reconciler.manifestSignature(
-        withFinding.value().runId, {findings.value()[0].integrityHash}));
-    REQUIRE(manifest.value()->signature != reconciler.manifestSignature(withFinding.value().runId, {}));
+        store.getRun(withFinding.value().runId).value(), {findings.value()[0].integrityHash}));
+    REQUIRE(manifest.value()->signature != reconciler.manifestSignature(store.getRun(withFinding.value().runId).value(), {}));
     REQUIRE(store.closeFinding(findings.value()[0].findingId, "reviewer", "Resolved").hasValue());
     auto afterClose = store.queryFindings(withFinding.value().runId, 10, 0);
     REQUIRE(afterClose.hasValue());

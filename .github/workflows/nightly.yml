@@ -56,23 +56,3 @@ jobs:
           cmake --build build_coverage --config Debug --parallel
           ctest --test-dir build_coverage --output-on-failure
           gcovr --root . --filter 'src/.*' --exclude 'tests/.*' --print-summary
-
-  dependency-check:
-    runs-on: ubuntu-24.04
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup vcpkg
-        uses: lukka/run-vcpkg@v11
-        with:
-          vcpkgDirectory: '${{ github.workspace }}/vcpkg'
-          vcpkgGitCommitId: '58845ed63eb19aff55e896ea1f5d51f2a0df5b66'
-          vcpkgArguments: 'install --feature-flags=manifests'
-
-      - name: Check for outdated packages
-        run: |
-          cd ${{ github.workspace }}/vcpkg
-          ./vcpkg outdated

@@ -9,12 +9,13 @@
 //
 // Guarantees:
 //  - migrate() is idempotent: safe to run on every startup.
-//  - migrate() never drops historical tables. Unknown future schema
+//  - migrate() never drops recorded evidence. (v4 replaced the derived
+//    violation_history table with a view over it.) Unknown future schema
 //    versions and legacy pre-split tables fail closed with an error,
 //    leaving existing data untouched.
 class SchemaManager {
 public:
-    static constexpr int kCurrentVersion = 3;
+    static constexpr int kCurrentVersion = 4;
 
     // Bring an open write connection to kCurrentVersion inside a
     // transaction. Read-only connections must NOT call this.

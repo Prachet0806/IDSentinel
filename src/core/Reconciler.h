@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <array>
+#include <optional>
 #include <cstdint>
 #include <vector>
 
@@ -42,14 +43,18 @@ public:
         const std::unordered_map<std::string, Identity>& hrSource,
         const std::unordered_map<std::string, Identity>& targetSystem,
         RunMode mode = RunMode::Normal,
-        const Exclusions& exclusions = {}
+        const Exclusions& exclusions = {},
+        const std::string& sourceSystem = "HR_API"
     );
 
-    // Static method for external verification
-    static std::string verifyHash(std::string_view uid, ViolationType type, Severity severity, std::string_view hmacKey);
+    // Current (V3) manifest: also covers the run's source, sizes and indeterminate counts.
+    std::string manifestSignature(const RunRecord& run, const std::vector<std::string>& hashes) const;
+    // V2 manifest, kept so runs sealed before schema v4 can still be verified.
     std::string manifestSignature(std::string_view runId, const std::vector<std::string>& hashes) const;
+    // Without a detail this produces the V2 signature of older runs.
     std::string findingSignature(std::string_view runId, std::string_view uid,
-                                 ViolationType type, Severity severity, std::string_view detectedAt) const;
+                                 ViolationType type, Severity severity, std::string_view detectedAt,
+                                 std::optional<std::string_view> detail = std::nullopt) const;
 
 private:
     IViolationStore* store_;
@@ -63,7 +68,6 @@ private:
     std::string generateRunID();
     static std::string generateFallbackRunID();
     std::string computeHash(std::string_view uid, ViolationType type, Severity severity);
-    static std::string computeHashStatic(std::string_view uid, ViolationType type, Severity severity, std::string_view hmacKey);
     static std::string hmacSha256(const std::uint8_t* key, size_t keyLen, std::string_view data);
     static std::string sha256(std::string_view data);
 };

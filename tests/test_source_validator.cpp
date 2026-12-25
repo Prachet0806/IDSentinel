@@ -2,7 +2,6 @@
 #include <core/SourceValidator.h>
 #include <core/Freshness.h>
 #include <core/Identity.h>
-#include <config/Config.h>
 #include <unordered_map>
 #include <limits>
 
@@ -64,57 +63,6 @@ TEST_CASE("SourceValidator - size constraints work", "[source_validator]") {
     auto result = validator.validate(small, "Test");
     REQUIRE(result.hasValue());
     REQUIRE(!result.value().warnings.empty());
-}
-
-TEST_CASE("SourceValidator - validateHeaders checks required columns", "[source_validator]") {
-    SourceValidator validator;
-
-    std::vector<std::string> validHeaders = {"id", "name", "department"};
-    REQUIRE(validator.validateHeaders(validHeaders).hasValue());
-
-    std::vector<std::string> missingDept = {"id", "name"};
-    auto result = validator.validateHeaders(missingDept);
-    REQUIRE(result.hasError());
-    REQUIRE(result.error().code == "VALIDATION_SCHEMA");
-}
-
-TEST_CASE("SourceValidator - fromConfig returns default config", "[source_validator]") {
-    Config cfg; // real config with defaults
-    auto result = SourceValidator::fromConfig(cfg);
-    REQUIRE(result.hasValue());
-    REQUIRE(result.value().requiredColumns.size() == 3);
-    REQUIRE(result.value().allowEmpty == false);
-    REQUIRE(result.value().maxMalformedRatio == 0.05);
-    REQUIRE(result.value().maxDuplicateRows == 0);
-}
-
-TEST_CASE("SourceValidator fails closed when freshness metadata is missing or stale", "[source_validator][freshness]") {
-    Config cfg;
-    cfg.source.maxFileAgeHours = 1;
-    auto configResult = SourceValidator::fromConfig(cfg);
-    REQUIRE(configResult.hasValue());
-    REQUIRE(configResult.value().checkFreshness);
-    REQUIRE(configResult.value().maxAge == std::chrono::hours(1));
-
-    SourceValidator validator(configResult.value());
-    const std::unordered_map<std::string, Identity> identities = {
-        { "101", { "101", "Alice", "IT" } }
-    };
-    REQUIRE(validator.validate(identities, "HR").hasError());
-    const auto now = std::chrono::system_clock::now();
-    REQUIRE(validator.validate(identities, "HR", 1, 0, 0,
-        now - std::chrono::minutes(90)).hasError());
-    REQUIRE(validator.validate(identities, "HR", 1, 0, 0,
-        now - std::chrono::minutes(30)).hasValue());
-
-    cfg.source.maxFileAgeHours = (std::numeric_limits<int>::max)();
-    auto largeLimit = SourceValidator::fromConfig(cfg);
-    REQUIRE(largeLimit.hasValue());
-    REQUIRE(SourceValidator(largeLimit.value()).validate(identities, "HR", 1, 0, 0,
-        now - std::chrono::hours(24)).hasValue());
-
-    cfg.source.maxFileAgeHours = -1;
-    REQUIRE(SourceValidator::fromConfig(cfg).hasError());
 }
 
 TEST_CASE("Freshness comparison preserves sub-hour boundaries without overflowing", "[source_validator][freshness]") {

@@ -20,7 +20,6 @@ struct CLIOptions {
     std::string keyFormat = "base64";
     bool validateOnly = false;
     std::string verifyRunId;
-    std::optional<std::string> verifyHmacKey;
     int findingId = 0;
     std::string closeActor;
     std::string closeReason;

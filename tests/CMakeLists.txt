@@ -40,6 +40,7 @@ target_link_libraries(idsentinel_tests PRIVATE
     nlohmann_json::nlohmann_json
     SQLite::SQLite3
     OpenSSL::Crypto
+    OpenSSL::SSL
 )
 
 add_test(NAME idsentinel_tests COMMAND idsentinel_tests)

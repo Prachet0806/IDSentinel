@@ -28,11 +28,12 @@ This document defines the formal correctness invariants that IDSentinel must uph
 ## Invariant Enforcement Rules
 
 ### Source Validation (I1-I4)
-- **Schema**: Every source must have required columns (`id`, `name`, `department`); header rows map by name (order-independent), headerless sources parse positionally
+- **Schema**: Every source must have required columns (`id`, `name`, `department`); header rows map by name (order-independent). The network feed must have a header; headerless local files parse positionally
 - **Non-empty**: Both HR and target sources must contain at least one valid identity
 - **No duplicates**: Duplicate `id` values fail reconciliation (`maxDuplicateRows=0`)
 - **Malformed threshold**: Configurable ratio of malformed rows allowed (default: 5%)
-- **Size sanity**: Target/HR size ratio outside [0.1, 10.0] aborts reconciliation
+- **Quotes and columns**: A misplaced quote aborts; rows with an unexpected column count are quarantined
+- **Size sanity**: Target/HR size ratio outside [0.1, 10.0] aborts reconciliation, as does either source falling below `min_hr_size_percent` of its last successful size
 
 ### Configuration (I6)
 - All config values validated at startup; `loadConfig()` returns `Result<Config>`
@@ -56,7 +57,7 @@ This document defines the formal correctness invariants that IDSentinel must uph
 - **Run lifecycle**: `RUNNING` → `SUCCESS` | `FAILED` | `ABANDONED`
 - **Stale detection**: On startup, ANY `RUNNING` run (crashed predecessor) → `ABANDONED`
 - **Completion proof**: `completeRun()` on a nonexistent run returns `RUN_NOT_FOUND`
-- **Signed evidence**: CLI-created successful runs have a versioned HMAC manifest covering run ID, finding count, and ordered hashes. Legacy or unsigned runs are unverifiable.
+- **Signed evidence**: CLI-created successful runs have a versioned HMAC manifest covering run ID, source, identity and indeterminate counts, and ordered hashes. Legacy or unsigned runs are unverifiable.
 - **Single writer**: Exclusive `<db>.lock` refuses concurrent runs
 
 ### Transport (supporting I1)

@@ -19,12 +19,10 @@ struct FindingView {
     std::string statusUpdatedAt;
     std::string statusUpdatedBy;
     std::string closureReason;
+    std::string detail;
 };
 
-struct RunInfo {
-    std::string runId;
-    std::string sourceSystem;
-    std::string targetSystem;
+struct RunInfo : RunRecord {
     std::string startedAt;
     std::string completedAt;
     RunStatus status = RunStatus::Running;
@@ -34,6 +32,7 @@ struct RunInfo {
 struct RunManifest {
     int expectedCount = 0;
     std::string signature;
+    int algorithmVersion = 0;
 };
 
 // I9/I10: reads go through a dedicated query interface so the write path

@@ -29,15 +29,21 @@ timeout_seconds = 30
 path = "test.db"
 wal_mode = false
 
+[logging]
+file = "logs/audit.log"
+
 [policy]
 orphan_severity = "HIGH"
 missing_severity = "LOW"
 )";
     f.close();
 
-    // We can't easily test loadConfig without env isolation
-    // This is a placeholder for the test structure
-    REQUIRE(std::filesystem::exists(configPath));
+    auto loaded = loadConfig(configPath);
+    REQUIRE(loaded.hasValue());
+    REQUIRE(loaded.value().network.timeoutSeconds == 30);
+    // Relative paths follow the config file, not the current directory.
+    REQUIRE(loaded.value().database.path == tmpDir / "test.db");
+    REQUIRE(loaded.value().logging.file == tmpDir / "logs" / "audit.log");
     std::filesystem::remove_all(tmpDir);
 }
 
@@ -45,10 +51,6 @@ TEST_CASE("Config - default paths are platform-appropriate", "[config]") {
     auto dbPath = getDefaultDatabasePath();
     REQUIRE(!dbPath.empty());
     REQUIRE(dbPath.filename() == "compliance.db");
-
-    auto logDir = getDefaultLogDirectory();
-    REQUIRE(!logDir.empty());
-    REQUIRE(logDir.filename() == "logs");
 }
 
 TEST_CASE("Config - parseLogLevel", "[config]") {

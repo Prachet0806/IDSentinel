@@ -38,16 +38,33 @@ TEST_CASE("Signed verification rejects deletion of every finding", "[verificatio
     options.verifyRunId = runId;
     REQUIRE(runVerify(options) == 0);
 
-    options.verifyHmacKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const auto wrongKeyConfig = directory / "wrong_key.toml";
+    {
+        std::ofstream config(wrongKeyConfig);
+        config << "[database]\npath = \"ledger.db\"\n"
+               << "[security]\nhmac_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n";
+    }
+    options.configPath = wrongKeyConfig;
     REQUIRE(runVerify(options) == 1);
-    options.verifyHmacKey.reset();
+    options.configPath = configPath;
+
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    const auto exec = [&](const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
+
+    // The source and the finding detail are signed too.
+    REQUIRE(exec("UPDATE recon_runs SET source_system='LOCAL_FALLBACK';"));
+    REQUIRE(runVerify(options) == 1);
+    REQUIRE(exec("UPDATE recon_runs SET source_system='HR_API';"));
+    REQUIRE(runVerify(options) == 0);
+    REQUIRE(exec("DROP TRIGGER trg_evidence_no_update; UPDATE finding_evidence SET detail='Nobody';"));
+    REQUIRE(runVerify(options) == 1);
+    REQUIRE(exec("UPDATE finding_evidence SET detail='Extra';"));
+    REQUIRE(runVerify(options) == 0);
 
     // Simulate an administrator changing the detection timestamp after
     // removing the guard. The HMAC must cover that immutable evidence field.
-    sqlite3* db = nullptr;
-    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
-    REQUIRE(sqlite3_exec(db, "DROP TRIGGER trg_evidence_no_update;"
-                             "UPDATE finding_evidence SET detected_at='2000-01-01T00:00:00Z';",
+    REQUIRE(sqlite3_exec(db, "UPDATE finding_evidence SET detected_at='2000-01-01T00:00:00Z';",
                          nullptr, nullptr, nullptr) == SQLITE_OK);
     REQUIRE(runVerify(options) == 1);
 
@@ -57,6 +74,47 @@ TEST_CASE("Signed verification rejects deletion of every finding", "[verificatio
     sqlite3_close(db);
     REQUIRE(runVerify(options) == 1);
 
+    std::error_code ec;
+    std::filesystem::remove_all(directory, ec);
+}
+
+TEST_CASE("Runs sealed before schema v4 still verify", "[verification]") {
+    constexpr const char* key = "dGhpcyBpcyBhIHRlc3Qga2V5IGZvciBzaWduaW5nIT0=";
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("idsentinel_verify_v2_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto dbPath = directory / "ledger.db";
+    const std::string detectedAt = "2026-01-01T00:00:00Z";
+    std::string signature;
+    {
+        ComplianceStore store(dbPath);
+        REQUIRE(store.openForWrite().hasValue());
+        REQUIRE(store.startRun(RunRecord{"OLD", "HR_API", "TARGET_SYSTEM"}).hasValue());
+        const Reconciler signer(nullptr, key);
+        const auto hash = signer.findingSignature("OLD", "999", ViolationType::OrphanAccount, Severity::Critical, detectedAt);
+        REQUIRE(store.logViolation(ViolationRecord{"999", ViolationType::OrphanAccount, Severity::Critical, detectedAt},
+                                   "OLD", hash).hasValue());
+        signature = signer.manifestSignature("OLD", {hash});
+        REQUIRE(store.completeRun("OLD", RunStatus::Success).hasValue());
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open(dbPath.string().c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, ("INSERT INTO run_manifests VALUES('OLD',2,1,'" + signature + "');").c_str(),
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    {
+        std::ofstream config(directory / "config.toml");
+        config << "[database]\npath = \"ledger.db\"\n[security]\nhmac_key = \"" << key << "\"\n";
+    }
+    CLIOptions options;
+    options.configPath = directory / "config.toml";
+    options.verifyRunId = "OLD";
+    REQUIRE(runVerify(options) == 0);
+
+    // Old signatures cannot vouch for a detail, so adding one must fail.
+    REQUIRE(sqlite3_exec(db, "DROP TRIGGER trg_evidence_no_update; UPDATE finding_evidence SET detail='forged';",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(runVerify(options) == 1);
+    sqlite3_close(db);
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
 }

@@ -103,14 +103,15 @@ TEST_CASE("CSVParser::parse - malformed rows tracked", "[csv]") {
     auto result = CSVParser::parse(csv);
     REQUIRE(result.hasValue());
     auto parseResult = result.value();
-    REQUIRE(parseResult.identities.size() == 2); // 101 and 103 (first 3 cols)
+    REQUIRE(parseResult.identities.size() == 1);
     REQUIRE(parseResult.totalRows == 3);
-    REQUIRE(parseResult.validRows == 2);
-    REQUIRE(parseResult.malformedRows == 1);
+    REQUIRE(parseResult.validRows == 1);
+    REQUIRE(parseResult.malformedRows == 2);
     REQUIRE(parseResult.duplicateRows == 0);
-    REQUIRE(parseResult.quarantinedRows.size() == 1);
+    REQUIRE(parseResult.quarantinedRows.size() == 2);
     REQUIRE(parseResult.quarantinedRows[0].rowNumber == 2);
     REQUIRE(parseResult.quarantinedRows[0].id == "102");
+    REQUIRE(parseResult.quarantinedRows[1].id == "103");
 }
 
 TEST_CASE("CSVParser identifies quarantined IDs with reordered headers", "[csv]") {
@@ -126,22 +127,6 @@ TEST_CASE("CSVParser identifies quarantined IDs with reordered headers", "[csv]"
     auto blankId = CSVParser::parse("department,name,id\nIT,Alice,E123\nIT,Bob, \n");
     REQUIRE(blankId.hasValue());
     REQUIRE_FALSE(blankId.value().quarantinedRows[0].id);
-}
-
-TEST_CASE("CSVParser::parseStream - callback invoked per row", "[csv]") {
-    std::string csv = "101,Alice,Engineering\n102,Bob,Sales\n";
-    std::stringstream ss(csv);
-    std::vector<std::vector<std::string>> rows;
-
-    auto result = CSVParser::parseStream(ss, [&](const std::vector<std::string>& cols) {
-        rows.push_back(cols);
-    });
-
-    REQUIRE(result.hasValue());
-    REQUIRE(rows.size() == 2);
-    REQUIRE(rows[0][0] == "101");
-    REQUIRE(rows[0][1] == "Alice");
-    REQUIRE(rows[1][0] == "102");
 }
 
 TEST_CASE("CSVParser::parse - reordered header maps by name", "[csv]") {
@@ -196,8 +181,46 @@ TEST_CASE("CSVParser::parseFile - missing file returns error", "[csv]") {
     REQUIRE(result.error().code == "FILE_OPEN");
 }
 
-TEST_CASE("CSVParser::loadFromFile - missing file returns error", "[csv]") {
-    auto result = CSVParser::loadFromFile(std::filesystem::path("/nonexistent/path.csv"));
-    REQUIRE(result.hasError());
-    REQUIRE(result.error().code == "FILE_OPEN");
+TEST_CASE("CSVParser rejects a header with a renamed column", "[csv]") {
+    auto renamed = CSVParser::parse("full_name,employee_id,department\nAlice,101,IT\n");
+    REQUIRE(renamed.hasError());
+    REQUIRE(renamed.error().code == "VALIDATION_SCHEMA");
+
+    // No known name at all: only callers that require a header can tell.
+    auto unknown = CSVParser::parse("emp_no,full_name,dept\n101,Alice,IT\n", false, true);
+    REQUIRE(unknown.hasError());
+    REQUIRE(unknown.error().code == "VALIDATION_SCHEMA");
+    REQUIRE(CSVParser::parse("id,name,department\n101,Alice,IT\n", false, true).hasValue());
+}
+
+TEST_CASE("CSVParser rejects misplaced quotes instead of swallowing rows", "[csv]") {
+    auto stray = CSVParser::parse("101,Bob \"Rock,IT\n102,C,IT\n103,Al\" ,IT\n");
+    REQUIRE(stray.hasError());
+    REQUIRE(stray.error().code == "CSV_QUOTES");
+    REQUIRE(CSVParser::parse("101,\"Bob\" Rock,IT\n").hasError());
+    REQUIRE(CSVParser::parse("101,\"Bob,IT\n102,\"C\",IT\n").hasError());
+}
+
+TEST_CASE("CSVParser quarantines rows with extra columns", "[csv]") {
+    auto idFirst = CSVParser::parse("id,name,department\n101,Smith, John,IT\n102,Bob,IT\n");
+    REQUIRE(idFirst.hasValue());
+    REQUIRE(idFirst.value().identities.size() == 1);
+    REQUIRE(idFirst.value().quarantinedRows.at(0).id == "101");
+
+    // The stray comma shifted the ID column, so the ID is unknown.
+    auto idLater = CSVParser::parse("name,id,department\nSmith, John,101,IT\n");
+    REQUIRE(idLater.hasValue());
+    REQUIRE_FALSE(idLater.value().quarantinedRows.at(0).id);
+
+    auto wide = CSVParser::parse("id,name,department,email\n101,Alice,IT,a@example.com\n");
+    REQUIRE(wide.hasValue());
+    REQUIRE(wide.value().malformedRows == 0);
+}
+
+TEST_CASE("CSVParser accepts CRLF files with blank lines", "[csv]") {
+    auto result = CSVParser::parse("id,name,department\r\n101,Alice,IT\r\n102,Bob,\"IT\"\r\n\r\n");
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().identities.size() == 2);
+    REQUIRE(result.value().identities.at("102").department == "IT");
+    REQUIRE(result.value().malformedRows == 0);
 }
