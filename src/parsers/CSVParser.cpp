@@ -236,7 +236,8 @@ Result<CSVParseResult> CSVParser::parseFromStream(std::istream& input, bool idCa
             } else {
                 auto [it, inserted] = result.identities.try_emplace(
                     id,
-                    Identity{id, cols[columns.name], cols[columns.department]});
+                    Identity{id, std::string(trimWhitespace(cols[columns.name])),
+                             std::string(trimWhitespace(cols[columns.department]))});
                 if (!inserted) {
                     SPDLOG_WARN("Duplicate ID in CSV: {}, keeping first occurrence", id);
                     ++result.duplicateRows;

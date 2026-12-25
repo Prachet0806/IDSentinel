@@ -184,7 +184,7 @@ any order. Local files may omit the header, in which case those are the first th
 columns. A quote may only surround a whole field; a misplaced quote stops the run. Rows
 whose column count differs from the first row are quarantined as malformed.
 
-IDs are trimmed on both feeds. ASCII letters are compared without case by default;
+IDs, names and departments are trimmed on both feeds. ASCII letters in IDs are compared without case by default;
 set `source.id_case_sensitive = true` (or `IDSENTINEL_SOURCE__ID_CASE_SENSITIVE=true`)
 when your ID scheme distinguishes case. Canonical IDs are used in findings.
 Malformed rows are logged with their source, line number, reason, and usable ID.

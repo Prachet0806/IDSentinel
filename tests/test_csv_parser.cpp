@@ -98,6 +98,13 @@ TEST_CASE("CSVParser normalizes IDs before duplicate detection", "[csv]") {
     REQUIRE(caseSensitive.value().identities.contains("e123"));
 }
 
+TEST_CASE("CSVParser trims names and departments like IDs", "[csv]") {
+    auto result = CSVParser::parse("101, Alice Engineer ,\tIT \n");
+    REQUIRE(result.hasValue());
+    REQUIRE(result.value().identities.at("101").name == "Alice Engineer");
+    REQUIRE(result.value().identities.at("101").department == "IT");
+}
+
 TEST_CASE("CSVParser::parse - malformed rows tracked", "[csv]") {
     std::string csv = "101,Alice,Engineering\n102,Bob\n103,Charlie,Marketing,Extra\n";
     auto result = CSVParser::parse(csv);
