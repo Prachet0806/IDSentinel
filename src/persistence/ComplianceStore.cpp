@@ -473,8 +473,9 @@ Result<std::vector<FindingView>> ComplianceStore::queryChanges( // NOLINT(readab
     auto previous = previousSuccessfulRun(runId);
     if (previous.hasError()) return Result<std::vector<FindingView>>::err(previous.error());
     if (listsPreviousRun(change) && !previous.value()) return Result<std::vector<FindingView>>::ok({});
-    const std::string listed = listsPreviousRun(change) ? *previous.value() : runId;
-    const std::string other = listsPreviousRun(change) ? runId : previous.value().value_or("");
+    std::string listed = runId;
+    std::string other = previous.value().value_or("");
+    if (listsPreviousRun(change)) std::swap(listed, other);
     const std::string sql =
         std::string("SELECT e.finding_id, e.run_id, e.user_id, e.violation_type, e.severity,"
                     " e.detected_at, s.status, e.integrity_hash, s.updated_at, s.updated_by, ") +

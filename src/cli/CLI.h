@@ -7,26 +7,27 @@
 #include <cstdint>
 
 struct CLIOptions {
-    enum class Command : std::uint8_t { Reconcile, Inspect, Config, Keygen, Verify, Close, Accept, Runs } command = Command::Reconcile;
+    // Largest members first: clang-tidy rejects the padding otherwise.
     std::optional<std::filesystem::path> configPath;
-    bool dryRun = false;
-    bool allowEmptyTarget = false;
-    bool allowLocalFallback = false;
     std::string runId;
     std::string inspectFormat = "table";
-    int inspectLimit = 100; // NOLINT(readability-magic-numbers): default page size
-    int inspectOffset = 0;
     std::string inspectChange; // empty: all findings of the run
-    int runsLimit = 20; // NOLINT(readability-magic-numbers): default page size
     std::string failOn; // empty: findings do not affect the exit code
-    int keyBits = 256; // NOLINT(readability-magic-numbers): HMAC-SHA256 default key size
     std::string keyFormat = "base64";
-    bool validateOnly = false;
     std::string verifyRunId;
-    int findingId = 0;
     std::string closeActor;
     std::string closeReason;
     std::optional<std::string> acceptUntil;
+    int inspectLimit = 100; // NOLINT(readability-magic-numbers): default page size
+    int inspectOffset = 0;
+    int runsLimit = 20; // NOLINT(readability-magic-numbers): default page size
+    int keyBits = 256; // NOLINT(readability-magic-numbers): HMAC-SHA256 default key size
+    int findingId = 0;
+    enum class Command : std::uint8_t { Reconcile, Inspect, Config, Keygen, Verify, Close, Accept, Runs } command = Command::Reconcile;
+    bool dryRun = false;
+    bool allowEmptyTarget = false;
+    bool allowLocalFallback = false;
+    bool validateOnly = false;
     bool withdraw = false;
 };
 
