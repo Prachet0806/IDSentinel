@@ -16,6 +16,7 @@ jobs:
     # (GitHub rejects it at parse time), so paths here use `github.workspace`.
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-binary-cache,readwrite"
     strategy:
       fail-fast: false
       matrix:
@@ -33,13 +34,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # vcpkg names each package by its exact inputs, so an older cache is always
+      # safe to restore: anything outdated is rebuilt.
+      - name: Restore vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: vcpkg-binary-cache
+          key: vcpkg-${{ matrix.os }}-latest
+          restore-keys: vcpkg-${{ matrix.os }}-
+
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '58845ed63eb19aff55e896ea1f5d51f2a0df5b66'
-          vcpkgArguments: 'install --feature-flags=manifests'
-          appendedCacheArgs: '--binarysource=clear;files,${{ github.workspace }}/vcpkg-binary-cache,readwrite'
 
       - name: Configure CMake (Windows)
         if: matrix.os == 'windows-latest'
@@ -67,6 +76,14 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=${{ matrix.vcpkg_triplet }} \
             -DBUILD_TESTING=ON \
             -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake
+
+      # Runs even if a later package failed, so a re-run continues from here.
+      - name: Save vcpkg packages
+        if: always() && hashFiles('vcpkg-binary-cache/**') != '' && steps.vcpkg-cache.outputs.cache-matched-key != format('vcpkg-{0}-{1}', matrix.os, hashFiles('vcpkg-binary-cache/**'))
+        uses: actions/cache/save@v5
+        with:
+          path: vcpkg-binary-cache
+          key: vcpkg-${{ matrix.os }}-${{ hashFiles('vcpkg-binary-cache/**') }}
 
       - name: Build
         run: cmake --build build --config ${{ matrix.build_type }} --parallel
