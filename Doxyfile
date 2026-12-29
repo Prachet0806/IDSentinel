@@ -1,6 +1,6 @@
 # Doxyfile for IDSentinel
 PROJECT_NAME           = "IDSentinel"
-PROJECT_NUMBER         = "1.0.0"
+PROJECT_NUMBER         = "1.1.0"
 PROJECT_BRIEF          = "Identity Reconciliation Engine"
 OUTPUT_DIRECTORY       = docs
 CREATE_SUBDIRS         = NO

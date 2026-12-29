@@ -1,7 +1,5 @@
 # IDSentinel
 
-*IDSentinel · `upgrade`*
-
 An identity-reconciliation engine whose findings **can be verified after the fact**. It compares an HR feed with a target-system snapshot, finds orphan or missing accounts and attribute drift, and seals each run with an HMAC-signed manifest.
 
 ```mermaid
@@ -19,11 +17,12 @@ flowchart LR
 
 - **Evidence is immutable; workflow can change.** Triggers reject UPDATE and DELETE on `finding_evidence`; status changes occupy a separate table with transition history.
 - **Runs are sealed.** HMAC-SHA256 covers run ID, source, identity counts, finding count, and ordered finding hashes. `idsentinel verify` checks zero-finding runs too. *Tradeoff: operators must manage the key.*
+- **Each run shows what changed.** Findings are new, ongoing or resolved since the previous successful run, and known ones can be accepted until a date.
 - **Bad input stops the run.** Schema, duplicate-ID, malformed-row threshold (5%), and size checks gate runs; network feeds are HTTPS-only and a single-writer lock prevents concurrent reconciliation.
 
 **Evidence:** 11 Catch2 test files with mocks, CI and nightly workflows, and clang-tidy and cppcheck checks.
 
-**Not yet built:** Delta reconciliation between runs or a remediation connector.
+**Not yet built:** a remediation connector.
 
 ## Features
 
@@ -33,7 +32,7 @@ flowchart LR
 * **Fetch Hardening** — Response size limit, retry with exponential backoff for transient failures, credential redaction in logs
 * **HMAC-SHA256 Integrity** — Durable runs require a 32-byte HMAC key and store a signed manifest that covers the run ID, source, identity counts, indeterminate counts, and ordered finding hashes
 * **Audit-Grade Persistence** — Immutable `finding_evidence` + mutable `finding_status` with full transition history; stale runs marked ABANDONED
-* **High Performance** — Streaming CSV ingestion, bulk insert for 100k+ identities, indexes on query paths
+* **High Performance** — Bulk insert for 100k+ identities, indexes on query paths
 * **Policy-Driven** — Configurable severity levels (CRITICAL/HIGH/MEDIUM/LOW) for orphan, missing, and drift findings
 * **Failure-Aware** — Invalid sources trigger hard stop; transaction rollback on any error; single-writer process lock
 * **Structured Logging** — Escaped JSON or text output; file logging is opt-in, with rotation support (spdlog)
@@ -61,7 +60,7 @@ IDSentinel/
 │   │   ├── SourceValidator.{h,cpp}   # Fail-closed source validation
 │   │   └── Reconciler.{h,cpp}        # Core reconciliation logic
 │   ├── connectors/NetworkConnector.{h,cpp} # libcurl wrapper (HTTPS-only, retry, size limit)
-│   ├── parsers/CSVParser.{h,cpp}     # CSV parsing (header mapping, streaming)
+│   ├── parsers/CSVParser.{h,cpp}     # CSV parsing (header mapping)
 │   └── persistence/
 │       ├── IViolationStore.h         # Write-path interface
 │       ├── IComplianceStore.h        # Read-path (query) interface
@@ -333,30 +332,52 @@ Indexes: `idx_evidence_run`, `idx_evidence_account`, `idx_evidence_type`, `idx_s
 
 ```
 $ idsentinel reconcile
-{"timestamp":"2026-09-30T10:30:45.123+0530","level":"info","logger":"idsentinel","message":"Starting reconciliation run: RUN_0x2748a3f2_0x7f8b1c2d"}
-{"timestamp":"2026-09-30T10:30:45.456+0530","level":"warning","logger":"idsentinel","message":"ORPHAN_ACCOUNT Detected: Evil Hacker (ID: 999)"}
-{"timestamp":"2026-09-30T10:30:45.457+0530","level":"info","logger":"idsentinel","message":"Run RUN_0x2748a3f2_0x7f8b1c2d completed: 1 orphans, 0 missing, 0 drifted"}
+Reconciliation Summary:
+  Run ID: RUN_3fa21ec52a5c4_ba7647996bce0a5d
+  HR Source: HR_API
+  Orphan Accounts: 1
+  Missing Accounts: 0
+  Attribute Drift: 0
+  Indeterminate Orphan Accounts: 0
+  Indeterminate Missing Accounts: 0
+  Status: SUCCESS
 
-$ idsentinel inspect --run-id RUN_0x2748a3f2_0x7f8b1c2d --format json
+Compared with: (no earlier successful run)
+  NEW: 1
+  ONGOING: 0
+  RESOLVED: 0
+  UNJUDGED: 0
+  Accepted exceptions: 0
+
+$ idsentinel inspect --run-id RUN_3fa21ec52a5c4_ba7647996bce0a5d --format json
 {
-  "run_id": "RUN_0x2748a3f2_0x7f8b1c2d",
-  "status": "SUCCESS",
-  "total_violations": 1,
   "finding_count": 1,
-  "limit": 100,
-  "offset": 0,
   "findings": [
     {
+      "change": "NEW",
+      "detail": "Evil Hacker",
+      "detected_at": "2026-12-29T06:34:42Z",
       "finding_id": 1,
-      "run_id": "RUN_0x2748a3f2_0x7f8b1c2d",
-      "user_id": "999",
-      "violation_type": "ORPHAN_ACCOUNT",
+      "integrity_hash": "c9b74d15...",
+      "run_id": "RUN_3fa21ec52a5c4_ba7647996bce0a5d",
       "severity": "CRITICAL",
-      "detected_at": "2026-09-29 10:30:45",
       "status": "OPEN",
-      "integrity_hash": "a1b2c3d4..."
+      "status_updated_at": "2026-12-29 06:34:42",
+      "status_updated_by": "system",
+      "user_id": "999",
+      "violation_type": "ORPHAN_ACCOUNT"
     }
-  ]
+  ],
+  "hr_identity_count": 1,
+  "indeterminate_missing": 0,
+  "indeterminate_orphans": 0,
+  "limit": 100,
+  "offset": 0,
+  "run_id": "RUN_3fa21ec52a5c4_ba7647996bce0a5d",
+  "source_system": "HR_API",
+  "status": "SUCCESS",
+  "target_identity_count": 2,
+  "total_violations": 1
 }
 ```
 
